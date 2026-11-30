@@ -12,6 +12,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,6 +164,21 @@ func TestHCIntegration(t *testing.T) {
 		t.Fatalf("backend %T", h.mux)
 	}
 
+	// A live coordinator terminal: workers become its children.
+	hb := h.mux.(*hcBackend)
+	coordRes, err := hb.client.call("terminal.run", map[string]any{
+		"name": "qm-coord-test", "line": "sleep 600", "no_parent": true, "no_notify": true,
+		"labels": map[string]string{hcLabelRole: "coordinator", hcLabelTool: toolName},
+	}, callTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var coordT hcTerminal
+	_ = json.Unmarshal(coordRes, &coordT)
+	if coordT.Address == "" {
+		t.Fatalf("coordinator terminal: %s", coordRes)
+	}
+
 	// dispatch -> the worker starts, reports idle, gets its brief.
 	msg, err := dispatch(cfg, h, "b-1", DispatchOpts{Kind: "claude"})
 	if err != nil {
@@ -179,6 +195,11 @@ func TestHCIntegration(t *testing.T) {
 		t.Fatal(err)
 	} else if s := string(res); !strings.Contains(s, `"qm.bead":"b-1"`) || !strings.Contains(s, `"qm.worktree":"`) || !strings.Contains(s, "repo.worktrees/qm-b-1") {
 		t.Errorf("worker terminal lacks qm.bead / qm.worktree: %s", s)
+	}
+	if res, err := hb.client.call("terminal.get", map[string]any{"terminal": "b-1"}, callTimeout); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(string(res), `"parent":"`+coordT.Address+`"`) {
+		t.Errorf("worker is not the coordinator's (%s) child: %s", coordT.Address, res)
 	}
 	eventually(t, 30*time.Second, "brief delivered and settled", func() (bool, string) {
 		screen, _ := h.Read("b-1", 200, callTimeout)

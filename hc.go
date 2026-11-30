@@ -389,6 +389,26 @@ func (b *hcBackend) list(all bool) ([]hcTerminal, error) {
 	return out.Terminals, json.Unmarshal(res, &out)
 }
 
+// coordinator is the address of the live coordinator terminal on w's core
+// (labelled qm.role=coordinator by quartermaster), or "".
+func (b *hcBackend) coordinator(w muxWhere) string {
+	ts, err := b.list(false)
+	if err != nil {
+		return ""
+	}
+	prefix := ""
+	if w.Machine != "" {
+		prefix = w.Machine + "/"
+	}
+	for _, t := range ts {
+		if t.State == "live" && t.Labels[hcLabelRole] == "coordinator" && t.Labels[hcLabelTool] == toolName &&
+			strings.HasPrefix(t.Address, prefix) && (prefix != "" || !strings.Contains(t.Address, "/")) {
+			return t.Address
+		}
+	}
+	return ""
+}
+
 func (b *hcBackend) get(target string) (hcTerminal, error) {
 	var t hcTerminal
 	res, err := b.client.call("terminal.get", map[string]any{"terminal": target}, callTimeout)
@@ -715,6 +735,15 @@ func (b *hcBackend) AgentStart(w muxWhere, name, kind, pane string, agentArgs ..
 		"no_parent":      true,
 		"outlive_parent": true,
 		"no_notify":      true,
+	}
+	// Workers are the coordinator's children (still outliving it, and with no
+	// notes typed into it), so clients that list agents by space, such as the
+	// Herdr app, show them as sub-agents under the coordinator's tab.
+	if p.role != "coordinator" {
+		if coord := b.coordinator(w); coord != "" {
+			delete(params, "no_parent")
+			params["parent"] = coord
+		}
 	}
 	if w.Machine == "" {
 		env["HC_SOCKET"] = b.client.socket
