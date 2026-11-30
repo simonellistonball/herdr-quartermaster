@@ -292,10 +292,14 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 	if b.Status != StatusClosed && !force {
 		return "", fmt.Errorf("%s is %s; close it first or pass --force", id, b.Status)
 	}
+	var worker *Agent
 	if agents, err := h.Agents(); err == nil {
-		for _, a := range agents {
-			if a.Name == agentName(id) && a.Status == "working" && !force {
-				return "", fmt.Errorf("%s's agent is still working", id)
+		for i, a := range agents {
+			if a.Name == agentName(id) {
+				if a.Status == "working" && !force {
+					return "", fmt.Errorf("%s's agent is still working", id)
+				}
+				worker = &agents[i]
 			}
 		}
 	}
@@ -309,6 +313,14 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 	}
 	if filepath.Clean(target.Path) == filepath.Clean(repo) {
 		return "", fmt.Errorf("refusing to remove the main checkout %s", target.Path)
+	}
+	// On hc a worker is a terminal of its own, not a pane of the worktree's
+	// workspace: removing the worktree would leave it running in a deleted
+	// folder, so end it first (as park does).
+	if h.mux != nil && worker != nil {
+		if err := h.Park(*worker); err != nil {
+			return "", fmt.Errorf("end %s's agent: %w", id, err)
+		}
 	}
 	if target.WorkspaceID != "" {
 		if err := h.WorktreeRemove(target.WorkspaceID, force); err != nil {

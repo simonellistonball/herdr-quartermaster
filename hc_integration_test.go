@@ -261,16 +261,20 @@ func TestHCIntegration(t *testing.T) {
 		t.Errorf("resumed without --continue: %s", args)
 	}
 
-	// /exit ends the terminal (the agent is its program); resolve then
-	// removes the closed bead's worktree with git.
-	if err := h.Prompt("b-1", "/exit"); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, 10*time.Second, "exited", func() (bool, string) { return agentNamed(t, h, "b-1") == nil, "listed" })
+	// resolve on a closed bead whose worker is still alive (idle): it ends the
+	// worker's terminal, then removes the worktree with git (on herdr closing
+	// the workspace did both).
+	eventually(t, 10*time.Second, "settled before resolve", func() (bool, string) {
+		a := agentNamed(t, h, "b-1")
+		return a != nil && agentReady(a), "not ready"
+	})
 	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do the thing","status":"closed","assignee":"claude"}]`)
 	res, err := resolve(cfg, h, "b-1", false)
 	if err != nil || !strings.HasPrefix(res, "removed worktree ") {
 		t.Fatalf("resolve %q %v", res, err)
+	}
+	if a := agentNamed(t, h, "b-1"); a != nil {
+		t.Fatalf("resolve left the worker running: %+v", a)
 	}
 	if wts, _ := h.Worktrees(cfg.Repo); len(wts) != 1 {
 		t.Fatalf("worktree left: %+v", wts)
