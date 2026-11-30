@@ -231,6 +231,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if err := setHostLabel(bd, b, host); err != nil {
 		return "", fmt.Errorf("label %s %s%s (its worktree is %s%s): %w", id, hostLabel, host, opened.Path, onHost(host), err)
 	}
+	hh.BeadLabel(opened.PaneID, id)
 	tab := firstTab(opened.PaneID)
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.

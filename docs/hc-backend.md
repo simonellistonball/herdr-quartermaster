@@ -181,3 +181,11 @@ in `[agents.<kind>] env` or the login profile.
 
 Remote machines (`on`, `machine/t7`, `machine.exec`) are covered by unit
 tests only.
+
+## Labels clients read
+
+Every worker terminal carries `qm.bead` (the bead id exactly as bd has it, since
+the terminal name is agentName's lowercased form) and `qm.worktree` (the
+worktree path), besides `qm.branch`, `qm.title`, `qm.kind`, `qm.role`, `qm.argv`
+and `qm.tool`. wherdr's beads plugin links agents to beads by `qm.bead`, then
+`qm.branch` / `qm.worktree`.

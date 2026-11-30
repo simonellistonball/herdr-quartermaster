@@ -36,13 +36,15 @@ import (
 
 // Labels quartermaster puts on its terminals.
 const (
-	hcLabelKind   = "qm.kind"   // claude, codex, muse, pi
-	hcLabelRole   = "qm.role"   // worker or coordinator
-	hcLabelTitle  = "qm.title"  // the bead title (herdr: the tab name)
-	hcLabelBranch = "qm.branch" // the worker's branch
-	hcLabelArgv   = "qm.argv"   // JSON argv the agent was started with
-	hcLabelTool   = "qm.tool"   // always toolName: ours, whatever the name
-	hcTokenPrefix = "qm."       // sidebar tokens: qm.sh_state, qm.sh_rank
+	hcLabelKind   = "qm.kind"     // claude, codex, muse, pi
+	hcLabelRole   = "qm.role"     // worker or coordinator
+	hcLabelTitle  = "qm.title"    // the bead title (herdr: the tab name)
+	hcLabelBranch = "qm.branch"   // the worker's branch
+	hcLabelArgv   = "qm.argv"     // JSON argv the agent was started with
+	hcLabelBead   = "qm.bead"     // the bead id, as bd has it (clients such as wherdr link by it)
+	hcLabelWT     = "qm.worktree" // the worktree the agent runs in
+	hcLabelTool   = "qm.tool"     // always toolName: ours, whatever the name
+	hcTokenPrefix = "qm."         // sidebar tokens: qm.sh_state, qm.sh_rank
 	hcNotifyDoc   = "quartermaster-notifications"
 	hcViewDoc     = "quartermaster-view"
 )
@@ -341,6 +343,7 @@ type hcPending struct {
 	role   string
 	title  string
 	branch string
+	bead   string
 }
 
 type hcBackend struct {
@@ -560,6 +563,26 @@ func (b *hcBackend) WorkspaceRename(w muxWhere, workspace, label string) error {
 
 // TabRename titles the terminal (a label; hc has no tabs): the pending one
 // when it hasn't started yet.
+// BeadLabel names the bead a worker's terminal is for (qm.bead), so clients can
+// link it without undoing agentName's lowercasing. A no-op on herdr, whose
+// workspaces carry the bead in their label already.
+func (h Herdr) BeadLabel(pane, beadID string) {
+	if b, ok := h.mux.(*hcBackend); ok {
+		b.setBead(h.where(), pane, beadID)
+	}
+}
+
+func (b *hcBackend) setBead(w muxWhere, pane, beadID string) {
+	b.mu.Lock()
+	if p, ok := b.pending[pane]; ok {
+		p.bead = beadID
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	_, _ = b.client.call("terminal.label", map[string]any{"terminal": hcAddr(w, pane), "labels": map[string]string{hcLabelBead: beadID}}, callTimeout)
+}
+
 func (b *hcBackend) TabRename(w muxWhere, tab, label string) error {
 	b.mu.Lock()
 	if p, ok := b.pending[tab]; ok {
@@ -677,6 +700,12 @@ func (b *hcBackend) AgentStart(w muxWhere, name, kind, pane string, agentArgs ..
 	}
 	if p.branch != "" {
 		labels[hcLabelBranch] = p.branch
+	}
+	if p.bead != "" {
+		labels[hcLabelBead] = p.bead
+	}
+	if p.cwd != "" {
+		labels[hcLabelWT] = p.cwd
 	}
 	env := map[string]string{"QUARTERMASTER_MUX": muxHC, "QUARTERMASTER_AGENT": name}
 	params := map[string]any{

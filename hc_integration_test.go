@@ -175,6 +175,11 @@ func TestHCIntegration(t *testing.T) {
 	if a == nil || a.Kind != "claude" || !strings.Contains(a.Cwd, "repo.worktrees/qm-b-1") {
 		t.Fatalf("agent %+v", a)
 	}
+	if res, err := h.mux.(*hcBackend).client.call("terminal.get", map[string]any{"terminal": "b-1"}, callTimeout); err != nil {
+		t.Fatal(err)
+	} else if s := string(res); !strings.Contains(s, `"qm.bead":"b-1"`) || !strings.Contains(s, `"qm.worktree":"`) || !strings.Contains(s, "repo.worktrees/qm-b-1") {
+		t.Errorf("worker terminal lacks qm.bead / qm.worktree: %s", s)
+	}
 	eventually(t, 30*time.Second, "brief delivered and settled", func() (bool, string) {
 		screen, _ := h.Read("b-1", 200, callTimeout)
 		a := agentNamed(t, h, "b-1")
