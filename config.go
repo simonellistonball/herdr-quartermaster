@@ -98,6 +98,9 @@ type Config struct {
 	// MCP chooses each claude session's MCP servers (homelab fork; mcp.go).
 	MCP MCPConfig `toml:"mcp"`
 
+	// Mux picks the terminal multiplexer: herdr or hc (homelab fork; mux.go).
+	Mux MuxConfig `toml:"mux"`
+
 	// Verifier checks in-scope beads before `quartermaster close` closes
 	// them; see accept.go.
 	Verifier VerifierConfig `toml:"verifier"`
@@ -450,6 +453,10 @@ func loadConfig() (Config, error) {
 		cfg.GiteaHosts = giteaHostsFromEnv()
 	}
 	setGiteaHosts(cfg.GiteaHosts, cfg.GiteaCLI)
+	if err := cfg.Mux.validate(); err != nil {
+		return cfg, err
+	}
+	setMux(cfg.Mux)
 	if err := cfg.validateHosts(); err != nil {
 		return cfg, err
 	}
@@ -538,9 +545,9 @@ func (c Config) allRepos() []string {
 // coordinator sees no agents.
 func (c Config) coordSocket() string {
 	if c.HerdrSocket != "" {
-		return c.HerdrSocket
+		return muxCoordSocket(c.HerdrSocket)
 	}
-	return defaultHerdrSocket()
+	return muxCoordSocket(defaultHerdrSocket())
 }
 
 func (c Config) tick() time.Duration { return time.Duration(max(c.TickSeconds, 5)) * time.Second }

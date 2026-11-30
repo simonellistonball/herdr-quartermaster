@@ -58,6 +58,8 @@ Usage:
   quartermaster resume [<bead>...] [--agent K]         restart exited agents in their worktrees, continuing
                 [--by WHO]                             their last conversation (all resumable if none given)
   quartermaster stale [--days N] [--release]           claims with no agent or worktree untouched N days
+  quartermaster park [--keep N] [--dry-run] [<agent>...] stop idle workers, keeping worktrees (resume brings them back)
+  quartermaster mux [status]                           which multiplexer (herdr or hc, [mux] backend) and its socket
                 [--by WHO]                             (default 7); --release reopens them
   quartermaster verify [<bead>...] [--yes]             stale beads with evidence they are already done; --yes
                                                        closes (at autonomy level 3+) or flags them like the ticker
@@ -214,6 +216,9 @@ func run(args []string) error {
 		return err
 	}
 	h := newHerdr()
+	if ok, err := forkCommand(cfg, h, args); ok {
+		return err
+	}
 	cmd, rest := args[0], args[1:]
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	kind := fs.String("agent", "", "agent kind: claude, codex, muse, pi or auto")
@@ -460,7 +465,7 @@ func run(args []string) error {
 	case "startup":
 		// Herdr runs this when the plugin loads. Views don't survive a server
 		// restart, so the view is set again here.
-		if err := setView(socketRPC{herdrSocket()}); err != nil {
+		if err := setView(viewRPC()); err != nil {
 			fmt.Fprintln(os.Stderr, "quartermaster: agent view:", err)
 		}
 		return tickerStart(cfg)
@@ -480,7 +485,7 @@ func run(args []string) error {
 		if err := tickerStop(); err != nil {
 			return err
 		}
-		if err := unconfigure(socketRPC{herdrSocket()}, h.Agents, h.ClearState); err != nil {
+		if err := unconfigure(viewRPC(), h.Agents, h.ClearState); err != nil {
 			return err
 		}
 		fmt.Println("agent view and sidebar tokens removed")

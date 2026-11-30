@@ -231,7 +231,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if err := setHostLabel(bd, b, host); err != nil {
 		return "", fmt.Errorf("label %s %s%s (its worktree is %s%s): %w", id, hostLabel, host, opened.Path, onHost(host), err)
 	}
-	tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
+	tab := firstTab(opened.PaneID)
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.
 	_ = os.Remove(noticePath(host, name))

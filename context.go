@@ -245,7 +245,7 @@ answer. Beads (bd) is the only task record; there is no TASKS.md.
   bead and briefs the agent. One bead per thread.
 - Talk to a worker with `+"`quartermaster tell <bead> \"...\"`"+`: a pi worker gets it over its
   control socket, queued behind a running turn; any other is typed into its pane, only when
-  it is at rest. Read it with `+"`herdr agent read <name> --source recent-unwrapped --lines 120`"+`
+  it is at rest. Read it with `+"`"+muxReadHint()+"`"+`
   (agent name = bead id with dots as dashes). Never type into a worker that is working or blocked.
 - A worker blocked at an approval prompt shows up in the inbox with the prompt,
   its options and a hash; `+"`quartermaster prompt <bead>`"+` reads it again. Answer only

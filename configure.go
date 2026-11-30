@@ -50,7 +50,7 @@ func configure(cfg Config, repoFlag string) ([]string, error) {
 		}
 	}
 
-	if err := setView(socketRPC{herdrSocket()}); err != nil {
+	if err := setView(viewRPC()); err != nil {
 		return append(out, "agent view not set (is herdr running?): "+err.Error()), nil
 	}
 	return append(out, `agent view set: label "quartermaster", sorted by thread state`), nil

@@ -242,7 +242,7 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 			return "", fmt.Errorf("open worktree %s: %w", r.Worktree.Branch, err)
 		}
 		pane = opened.PaneID
-		_ = h.TabRename(pane[:strings.LastIndex(pane, ":")]+":t1", shortTitle(r.Bead.Title, 34))
+		_ = h.TabRename(firstTab(pane), shortTitle(r.Bead.Title, 34))
 	} else {
 		panes, err := h.Panes(r.Worktree.WorkspaceID)
 		if err != nil {
