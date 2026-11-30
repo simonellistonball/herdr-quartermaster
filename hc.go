@@ -16,7 +16,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,9 +46,13 @@ const (
 	hcLabelBead   = "qm.bead"     // the bead id, as bd has it (clients such as wherdr link by it)
 	hcLabelWT     = "qm.worktree" // the worktree the agent runs in
 	hcLabelTool   = "qm.tool"     // always toolName: ours, whatever the name
-	hcTokenPrefix = "qm."         // sidebar tokens: qm.sh_state, qm.sh_rank
-	hcNotifyDoc   = "quartermaster-notifications"
-	hcViewDoc     = "quartermaster-view"
+
+	// The Herdr app's placement labels (see herdrPlacement).
+	hcLabelHerdrSpace = "herdr.space"
+	hcLabelHerdrTab   = "herdr.tab"
+	hcTokenPrefix     = "qm." // sidebar tokens: qm.sh_state, qm.sh_rank
+	hcNotifyDoc       = "quartermaster-notifications"
+	hcViewDoc         = "quartermaster-view"
 )
 
 // hcStartTimeout is how long AgentStart waits for the agent's first status
@@ -736,9 +742,13 @@ func (b *hcBackend) AgentStart(w muxWhere, name, kind, pane string, agentArgs ..
 		"outlive_parent": true,
 		"no_notify":      true,
 	}
+	for k, v := range herdrPlacement(p) {
+		labels[k] = v
+	}
 	// Workers are the coordinator's children (still outliving it, and with no
-	// notes typed into it), so clients that list agents by space, such as the
-	// Herdr app, show them as sub-agents under the coordinator's tab.
+	// notes typed into it), so clients that walk the agent tree, such as
+	// wherdr, find them under it. Herdr shows them in their own spaces
+	// (herdrPlacement), and its kill walks stop at a herdr.space label.
 	if p.role != "coordinator" {
 		if coord := b.coordinator(w); coord != "" {
 			delete(params, "no_parent")
@@ -764,6 +774,28 @@ func (b *hcBackend) AgentStart(w muxWhere, name, kind, pane string, agentArgs ..
 		return err
 	}
 	return b.awaitReady(hcAddr(w, name))
+}
+
+// herdrPlacement labels an agent's terminal so the Herdr app (every client of
+// this core, local or over `hc machine`) shows it without being told: Herdr
+// shows only terminals that have a pane or carry herdr.space/herdr.tab, and
+// turns an id it doesn't know into a new space or tab. Each worker gets a
+// space of its own, keyed by its worktree, so its folder is the worktree and
+// Herdr's sidebar nests it under the repo's space with its branch and
+// ahead/behind; the coordinator gets one space for itself. The ids are
+// derived, not random, so a resumed agent (same worktree) lands in the same
+// space, and Herdr drops the space when the terminal ends. Closing that
+// space in Herdr ends the agent, as closing any Herdr pane does.
+func herdrPlacement(p *hcPending) map[string]string {
+	key := "worker:" + p.cwd
+	if p.role == "coordinator" {
+		key = "coordinator"
+	}
+	id := func(kind string) string {
+		sum := sha256.Sum256([]byte("quartermaster/" + kind + "/" + key))
+		return kind + hex.EncodeToString(sum[:16])
+	}
+	return map[string]string{hcLabelHerdrSpace: id("sp"), hcLabelHerdrTab: id("tb")}
 }
 
 // awaitReady waits for a new agent's first idle or done report.

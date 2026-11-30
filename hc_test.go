@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -303,6 +304,19 @@ func TestHCWorktreeAndAgentStart(t *testing.T) {
 	if labels[hcLabelKind] != "claude" || labels[hcLabelTitle] != "Fix the thing" || labels[hcLabelBranch] != "qm/hub-1" || labels[hcLabelRole] != "worker" || labels[hcLabelTool] != toolName {
 		t.Errorf("labels %v", labels)
 	}
+	space, _ := labels[hcLabelHerdrSpace].(string)
+	tab, _ := labels[hcLabelHerdrTab].(string)
+	if !regexp.MustCompile(`^sp[0-9a-f]{32}$`).MatchString(space) || !regexp.MustCompile(`^tb[0-9a-f]{32}$`).MatchString(tab) {
+		t.Errorf("herdr placement %q %q", space, tab)
+	}
+	// The same worktree always maps to the same space, so a resumed worker
+	// lands where it was; another worktree or the coordinator does not.
+	same := herdrPlacement(&hcPending{cwd: want, role: "worker"})
+	other := herdrPlacement(&hcPending{cwd: repo + ".worktrees/qm-hub-2", role: "worker"})
+	coord := herdrPlacement(&hcPending{cwd: want, role: "coordinator"})
+	if same[hcLabelHerdrSpace] != space || same[hcLabelHerdrTab] != tab || other[hcLabelHerdrSpace] == space || coord[hcLabelHerdrSpace] == space {
+		t.Errorf("placement same %v other %v coordinator %v, want space %s", same, other, coord, space)
+	}
 	var argv []string
 	if err := json.Unmarshal([]byte(labels[hcLabelArgv].(string)), &argv); err != nil || argv[0] != "claude" || argv[3] != "--settings" {
 		t.Errorf("recorded argv %q %v", argv, err)
@@ -348,7 +362,8 @@ func TestHCAgentStartNotReady(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	run := f.last("terminal.run")
-	if labels := run["labels"].(map[string]any); labels[hcLabelRole] != "coordinator" {
+	if labels := run["labels"].(map[string]any); labels[hcLabelRole] != "coordinator" ||
+		labels[hcLabelHerdrSpace] != herdrPlacement(&hcPending{role: "coordinator"})[hcLabelHerdrSpace] {
 		t.Errorf("labels %v", labels)
 	}
 	if line := run["line"].(string); line != "exec 'codex'" {
