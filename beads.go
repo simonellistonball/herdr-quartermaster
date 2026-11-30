@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +44,29 @@ type Dependency struct {
 	Type      string `json:"type"`
 }
 
+// UnmarshalJSON accepts both bd list's {depends_on_id, type} shape and bd
+// show's expanded {id, dependency_type} shape.
+func (d *Dependency) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		DependsOn      string `json:"depends_on_id"`
+		Type           string `json:"type"`
+		ID             string `json:"id"`
+		DependencyType string `json:"dependency_type"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	d.DependsOn = raw.DependsOn
+	if d.DependsOn == "" {
+		d.DependsOn = raw.ID
+	}
+	d.Type = raw.Type
+	if d.Type == "" {
+		d.Type = raw.DependencyType
+	}
+	return nil
+}
+
 func (b Bead) HasLabel(l string) bool {
 	for _, x := range b.Labels {
 		if x == l {
@@ -47,6 +74,39 @@ func (b Bead) HasLabel(l string) bool {
 		}
 	}
 	return false
+}
+
+// parentIDs returns the unique parent bead IDs of b: its Parent field plus
+// any "parent-child" dependency edge.
+func (b Bead) parentIDs() []string {
+	var out []string
+	if b.Parent != "" {
+		out = append(out, b.Parent)
+	}
+	for _, d := range b.Dependencies {
+		if d.Type == "parent-child" && d.DependsOn != "" && !slices.Contains(out, d.DependsOn) {
+			out = append(out, d.DependsOn)
+		}
+	}
+	return out
+}
+
+// openChildCounts counts non-closed child beads per parent bead ID.
+func openChildCounts(beads []Bead) map[string]int {
+	counts := map[string]int{}
+	for _, b := range beads {
+		if b.Status == StatusClosed {
+			continue
+		}
+		for _, p := range b.parentIDs() {
+			counts[p]++
+		}
+	}
+	return counts
+}
+
+func isActiveStatus(status string) bool {
+	return status == StatusInProgress || status == StatusNeedsMe || status == StatusBlocked
 }
 
 const (
@@ -59,87 +119,339 @@ const (
 	LabelRollingOut  = "rolling-out"
 )
 
+var (
+	errBeadNotFound   = errors.New("bead not found")
+	errMemoryNotFound = errors.New("memory not found")
+)
+
 type Beads struct {
 	// actor is recorded as the claimer: the agent being started, not whoever
 	// pressed the key.
 	actor string
+	// dir pins BEADS_DIR (scrubbing competing BEADS_* database overrides) when
+	// set, so callers resolve quartermaster's configured workspace regardless
+	// of cwd or caller environment.
+	dir string
+	// readonly passes --readonly to bd for read-only wrappers.
+	readonly bool
 }
 
-func (b Beads) run(args ...string) ([]byte, error) {
+// beadsDir is the configured Beads database directory for c: beads_dir when
+// set, else repo/.beads.
+func (c Config) beadsDir() string {
+	if c.BeadsDir != "" {
+		return c.BeadsDir
+	}
+	if c.Repo != "" {
+		return filepath.Join(c.Repo, ".beads")
+	}
+	return ""
+}
+
+// readBeads returns a read-only Beads handle pinned to c's configured database.
+func (c Config) readBeads() Beads {
+	return Beads{dir: c.beadsDir(), readonly: true}
+}
+
+// beadsEnv returns environ with BD_JSON_ENVELOPE removed and, when beadsDir is
+// set, every BEADS_* variable replaced by the pinned BEADS_DIR (plus
+// BEADS_ACTOR when actor is set).
+func beadsEnv(environ []string, beadsDir, actor string) []string {
+	env := slices.Clone(environ)
+	if beadsDir != "" {
+		env = slices.DeleteFunc(env, func(kv string) bool {
+			return strings.HasPrefix(kv, "BEADS_") || strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
+		})
+		env = append(env, "BEADS_DIR="+beadsDir)
+		if actor != "" {
+			env = append(env, "BEADS_ACTOR="+actor)
+		}
+		return env
+	}
+	env = slices.DeleteFunc(env, func(kv string) bool {
+		return strings.HasPrefix(kv, "BD_JSON_ENVELOPE=")
+	})
+	if actor != "" {
+		env = append(env, "BEADS_ACTOR="+actor)
+	}
+	return env
+}
+
+func (b Beads) runRaw(args ...string) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bd", args...)
-	if b.actor != "" {
-		cmd.Env = append(cmd.Environ(), "BEADS_ACTOR="+b.actor)
-	}
+	cmd.Env = beadsEnv(os.Environ(), b.dir, b.actor)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("bd %s: %v: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func (b Beads) run(args ...string) ([]byte, error) {
+	stdout, stderr, err := b.runRaw(args...)
+	if err != nil {
+		return nil, fmt.Errorf("bd %s: %v: %s", args[0], err, strings.TrimSpace(string(stderr)))
 	}
-	return stdout.Bytes(), nil
+	return stdout, nil
 }
 
 func (b Beads) list(args ...string) ([]Bead, error) {
+	beadsDir := b.resolvedDir()
+	allowAmbientEnv := b.dir == ""
+	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
+		if beads, err := doltQueryList(cfg, args); err == nil {
+			return beads, nil
+		}
+	}
+	return b.listCachedOrCLI(beadsDir, args...)
+}
+
+func (b Beads) listCachedOrCLI(beadsDir string, args ...string) ([]Bead, error) {
+	key, cacheable := listCacheKey(args)
+	var stampBefore beadsCacheStamp
+	var hasStamp bool
+	if cacheable {
+		if stampBefore, hasStamp = readBeadsCacheStamp(beadsDir); hasStamp {
+			if cached, ok := loadBeadsCache(beadsDir, key, stampBefore, 0); ok {
+				return cached, nil
+			}
+		}
+	}
+
 	out, err := b.run(append([]string{"list", "--json", "--limit", "0"}, args...)...)
 	if err != nil {
 		return nil, err
 	}
 	var beads []Bead
-	if len(bytes.TrimSpace(out)) == 0 {
-		return nil, nil
+	if len(bytes.TrimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &beads); err != nil {
+			return nil, err
+		}
 	}
-	return beads, json.Unmarshal(out, &beads)
+	if cacheable && hasStamp {
+		if stampAfter, ok := readBeadsCacheStamp(beadsDir); ok && stampAfter == stampBefore {
+			saveBeadsCache(beadsDir, key, stampAfter, beads)
+		}
+	}
+	return beads, nil
 }
 
 // Active is every bead a worker could be on or a human could be owed.
 func (b Beads) Active() ([]Bead, error) {
-	return b.list("--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ","))
+	args := []string{"--status", strings.Join([]string{StatusInProgress, StatusNeedsMe, StatusBlocked}, ",")}
+	beadsDir := b.resolvedDir()
+	allowAmbientEnv := b.dir == ""
+	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
+		if beads, err := doltQueryList(cfg, args); err == nil {
+			return beads, nil
+		}
+	}
+	if stamp, ok := readBeadsCacheStamp(beadsDir); ok {
+		key, _ := listCacheKey(args)
+		if cached, hit := loadBeadsCache(beadsDir, key, stamp, 0); hit {
+			return cached, nil
+		}
+		if derived, hit := deriveFromNonClosedCache(beadsDir, stamp, func(item Bead) bool {
+			return isActiveStatus(item.Status)
+		}); hit {
+			return derived, nil
+		}
+	}
+	return b.listCachedOrCLI(beadsDir, args...)
+}
+
+// NonClosed is every open, in_progress, needs_me, or blocked bead.
+func (b Beads) NonClosed() ([]Bead, error) {
+	return b.list("--status", strings.Join(boardStatuses, ","))
 }
 
 func (b Beads) Next() ([]Bead, error) {
-	return b.list("--status", StatusOpen, "--label", LabelNext)
+	args := []string{"--status", StatusOpen, "--label", LabelNext}
+	beadsDir := b.resolvedDir()
+	allowAmbientEnv := b.dir == ""
+	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
+		if beads, err := doltQueryList(cfg, args); err == nil {
+			return beads, nil
+		}
+	}
+	if stamp, ok := readBeadsCacheStamp(beadsDir); ok {
+		key, _ := listCacheKey(args)
+		if cached, hit := loadBeadsCache(beadsDir, key, stamp, 0); hit {
+			return cached, nil
+		}
+		if derived, hit := deriveFromNonClosedCache(beadsDir, stamp, func(item Bead) bool {
+			return item.Status == StatusOpen && item.HasLabel(LabelNext)
+		}); hit {
+			return derived, nil
+		}
+	}
+	return b.listCachedOrCLI(beadsDir, args...)
 }
 
 func (b Beads) Ready() ([]Bead, error) {
+	beadsDir := b.resolvedDir()
+	allowAmbientEnv := b.dir == ""
+	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
+		if beads, err := doltQueryReady(cfg, 30); err == nil {
+			return beads, nil
+		}
+	}
+
+	const key = "ready:30"
+	stampBefore, hasStamp := readBeadsCacheStamp(beadsDir)
+	if hasStamp {
+		if cached, ok := loadBeadsCache(beadsDir, key, stampBefore, readyCacheMaxAge); ok {
+			return cached, nil
+		}
+	}
+
 	out, err := b.run("ready", "--json", "--limit", "30")
 	if err != nil {
 		return nil, err
 	}
 	var beads []Bead
-	if len(bytes.TrimSpace(out)) == 0 {
-		return nil, nil
+	if len(bytes.TrimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &beads); err != nil {
+			return nil, err
+		}
 	}
-	return beads, json.Unmarshal(out, &beads)
+	if hasStamp {
+		if stampAfter, ok := readBeadsCacheStamp(beadsDir); ok && stampAfter == stampBefore {
+			saveBeadsCache(beadsDir, key, stampAfter, beads)
+		}
+	}
+	return beads, nil
 }
 
 func (b Beads) Show(id string) (Bead, error) {
-	out, err := b.run("show", id, "--json")
+	if strings.TrimSpace(id) == "" {
+		return Bead{}, errors.New("bead id is required")
+	}
+	beadsDir := b.resolvedDir()
+	allowAmbientEnv := b.dir == ""
+	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
+		if bead, found, err := doltQueryShow(cfg, id); err == nil && found {
+			return bead, nil
+		}
+	}
+	args := []string{"show", id, "--json"}
+	if b.readonly {
+		args = []string{"show", "--json", "--readonly", "--", id}
+	}
+	out, stderr, err := b.runRaw(args...)
 	if err != nil {
-		return Bead{}, err
+		if isBeadNotFound(out, stderr) {
+			return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
+		}
+		return Bead{}, fmt.Errorf("bd show: %v: %s", err, strings.TrimSpace(string(stderr)))
 	}
 	var beads []Bead
 	if err := json.Unmarshal(out, &beads); err != nil {
 		return Bead{}, err
 	}
 	if len(beads) == 0 {
-		return Bead{}, fmt.Errorf("no bead %s", id)
+		return Bead{}, fmt.Errorf("%w: %s", errBeadNotFound, id)
 	}
 	return beads[0], nil
 }
 
+func isBeadNotFound(stdout, stderr []byte) bool {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(stdout), &payload) == nil && payload.Error != "" {
+		msg := strings.ToLower(payload.Error)
+		return strings.Contains(msg, "no issues found") || strings.Contains(msg, "issue not found")
+	}
+	low := strings.ToLower(string(stderr))
+	if strings.Contains(low, "database") {
+		return false
+	}
+	return strings.Contains(low, "no issues found") || (strings.Contains(low, "issue ") && strings.Contains(low, " not found"))
+}
+
+// Recall retrieves a stored bd remember memory by exact key without writing
+// any state.
+func (b Beads) Recall(key string) (string, error) {
+	if strings.TrimSpace(key) == "" {
+		return "", errors.New("memory key is required")
+	}
+	beadsDir := b.resolvedDir()
+	allowAmbientEnv := b.dir == ""
+	if cfg, ok := resolveDoltServerConfig(beadsDir, allowAmbientEnv); ok {
+		if val, found, err := doltQueryRecall(cfg, key); err == nil && found {
+			return val, nil
+		}
+	}
+	args := []string{"recall", "--json"}
+	if b.readonly {
+		args = append(args, "--readonly")
+	}
+	args = append(args, "--", key)
+	out, stderr, err := b.runRaw(args...)
+	var resp struct {
+		Found *bool  `json:"found"`
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	parsed := json.Unmarshal(bytes.TrimSpace(out), &resp) == nil
+	if err != nil {
+		if parsed && resp.Found != nil && !*resp.Found {
+			return "", fmt.Errorf("%w: %s", errMemoryNotFound, key)
+		}
+		if strings.Contains(strings.ToLower(string(stderr)), "no memory with key") {
+			return "", fmt.Errorf("%w: %s", errMemoryNotFound, key)
+		}
+		return "", fmt.Errorf("bd recall: %v: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	if !parsed || resp.Found == nil {
+		return "", fmt.Errorf("bd recall: unexpected output for key %q", key)
+	}
+	if !*resp.Found {
+		return "", fmt.Errorf("%w: %s", errMemoryNotFound, key)
+	}
+	return resp.Value, nil
+}
+
+// Remember stores a durable memory via `bd remember --key <key> -- <value>`.
+func (b Beads) Remember(key, value string) error {
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+	if key == "" {
+		return errors.New("memory key is required")
+	}
+	if value == "" {
+		return errors.New("memory value is required")
+	}
+	_, err := b.run("remember", "--key", key, "--", value)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
+	return err
+}
+
 func (b Beads) Claim(id string) error {
 	_, err := b.run("update", id, "--claim")
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
 	return err
 }
 
 func (b Beads) SetStatus(id, status string) error {
 	_, err := b.run("update", id, "--status", status)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
 	return err
 }
 
 func (b Beads) Note(id, text string) error {
 	_, err := b.run("note", id, text)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
 	return err
 }
 
@@ -149,6 +461,76 @@ func (b Beads) SetLabel(id, label string, on bool) error {
 		op = "remove"
 	}
 	_, err := b.run("label", op, id, label)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
+	return err
+}
+
+// BeadCreateOpts configures `bd create --json` for helper commands such as
+// chained rollout beads and spawned reviewer beads.
+type BeadCreateOpts struct {
+	Title       string
+	Type        string
+	Priority    int
+	Description string
+	Parent      string
+	Labels      []string
+	BlockedBy   []string
+}
+
+func (b Beads) Create(opts BeadCreateOpts) (Bead, error) {
+	title := strings.TrimSpace(opts.Title)
+	if title == "" {
+		return Bead{}, errors.New("bead title is required")
+	}
+	issueType := opts.Type
+	if issueType == "" {
+		issueType = "task"
+	}
+	args := []string{"create", title, "--json", "-t", issueType, "-p", strconv.Itoa(opts.Priority)}
+	if opts.Description != "" {
+		args = append(args, "-d", opts.Description)
+	}
+	if opts.Parent != "" {
+		args = append(args, "--parent", opts.Parent)
+	}
+	if len(opts.Labels) > 0 {
+		args = append(args, "-l", strings.Join(opts.Labels, ","))
+	}
+	if len(opts.BlockedBy) > 0 {
+		deps := make([]string, 0, len(opts.BlockedBy))
+		for _, dep := range opts.BlockedBy {
+			if dep = strings.TrimSpace(dep); dep != "" {
+				deps = append(deps, "blocked-by:"+dep)
+			}
+		}
+		if len(deps) > 0 {
+			args = append(args, "--deps", strings.Join(deps, ","))
+		}
+	}
+	out, err := b.run(args...)
+	if err != nil {
+		return Bead{}, err
+	}
+	invalidateBeadsCache(b.resolvedDir())
+	trimmed := bytes.TrimSpace(out)
+	var single Bead
+	if err := json.Unmarshal(trimmed, &single); err == nil && single.ID != "" {
+		return single, nil
+	}
+	var list []Bead
+	if err := json.Unmarshal(trimmed, &list); err == nil && len(list) > 0 && list[0].ID != "" {
+		return list[0], nil
+	}
+	return Bead{}, fmt.Errorf("bd create: unexpected JSON output: %s", shortTitle(string(trimmed), 120))
+}
+
+func (b Beads) AddDep(id, dependsOn string) error {
+	_, err := b.run("dep", "add", id, dependsOn)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
 	return err
 }
 

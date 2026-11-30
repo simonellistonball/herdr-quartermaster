@@ -14,19 +14,31 @@ import (
 func TestMain(m *testing.M) {
 	// Protocol fixtures are already isolated by their parent test. Avoid
 	// replacing their private supervisor state, or writing Go's PASS to RPC.
+	if os.Getenv("QM_FORK_SUPERVISOR") == "1" && os.Getenv("QM_RPC_CHILD") != "1" {
+		TestRPCForkSupervisorProcess(nil)
+	}
 	if os.Getenv("QM_RPC_SUPERVISOR") == "1" && os.Getenv("QM_RPC_CHILD") != "1" {
 		TestRPCSupervisorProcess(nil)
 	}
 	if os.Getenv("QM_RPC_CHILD") == "1" {
 		TestRPCChildProcess(nil)
 	}
+	cleanupTmp := initFastTestTmpDir()
 	home, err := os.MkdirTemp("", "quartermaster-test-home")
 	if err != nil {
+		cleanupTmp()
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	os.Setenv("HOME", home)
 	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	os.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	for _, k := range []string{"HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION", "BEADS_DIR"} {
+		os.Unsetenv(k)
+	}
+	if u := os.Getenv("QM_TEST_USERNAME"); u != "" {
+		currentUsername = func() (string, error) { return u, nil }
+	}
 	for _, suffix := range []string{"CONFIG_DIR", "STATE_DIR"} {
 		for _, k := range envNames(suffix) {
 			os.Unsetenv(k)
@@ -34,6 +46,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	os.RemoveAll(home)
+	cleanupTmp()
 	os.Exit(code)
 }
 

@@ -13,7 +13,7 @@ import (
 
 // kinds are the agents quartermaster starts, by their Herdr kind, which is
 // also the executable and the actor a worker claims its bead as.
-var kinds = []string{"claude", "codex", "muse", "pi"}
+var kinds = []string{"claude", "codex", "muse", "pi", "agy"}
 
 var validKinds = func() map[string]bool {
 	m := map[string]bool{}
@@ -23,7 +23,7 @@ var validKinds = func() map[string]bool {
 	return m
 }()
 
-// kindList names the kinds for messages: "claude, codex, muse or pi".
+// kindList names the kinds for messages: "claude, codex, muse, pi or agy".
 func kindList(extra ...string) string {
 	all := append(slices.Clone(kinds), extra...)
 	return strings.Join(all[:len(all)-1], ", ") + " or " + all[len(all)-1]
@@ -34,28 +34,57 @@ func kindList(extra ...string) string {
 // from a SessionStart hook; an agent without one is told to run it, and an
 // agent with one isn't asked to load its large output twice.
 func brief(b Bead, branch, path, linear, instructions string) string {
+	return briefWithForge(b, branch, path, linear, instructions, true)
+}
+
+func briefWithForge(b Bead, branch, path, linear, instructions string, useGitHub bool) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "You are the quartermaster worker for bead %s: %s\n", b.ID, b.Title)
 	fmt.Fprintf(&s, "It is already claimed for you. Worktree %s on branch %s.\n", path, branch)
 	fmt.Fprintf(&s, "Start with `bd prime` unless its output (\"Beads Workflow Context\") is already in your context from a session hook, then `bd show %s`.\n\n", b.ID)
-	s.WriteString(`How this thread reports (the quartermaster ticker and coordinator read these, not your chat):
-- Keep the bead current with ` + "`bd note`" + `: findings, decisions, blockers.
-- When you open a PR, ` + "`bd note " + b.ID + " \"PR: <url>\"`" + ` so the ticker follows it. It will prompt you when checks fail, review feedback lands, or it merges.
-- Turn on auto-merge for every non-draft PR you open, and for a draft when you mark it ready, once ` + "`quartermaster autonomy check " + b.ID + " --action merge`" + ` passes: ` + "`gh pr merge <url> --auto --squash`" + `. If the check fails, leave it off and the user merges. It still waits for the repo's required reviews and checks. Leave it off on drafts and on a PR that needs a human decision; turn it off (` + "`gh pr merge <url> --disable-auto`" + `) if a PR comes to need one. If the repo refuses (auto-merge not allowed), note that on the bead and carry on.
-- If you need a human decision: put the exact question and options in a note, run ` + "`bd update " + b.ID + " --status needs_me`" + `, and stop. When the decision has enumerated options, write that note as ` + "`QUESTION: <question> Recommendation: <n> — <why>`" + `, then ` + "`OPTIONS:`" + `, then one ` + "`<n>. <option>`" + ` line each, then ` + "`CLASS: <n> — <step>`" + ` (one multi-line note): the user can then answer it by tapping a link, which notes ` + "`NEEDS_ME ANSWERED: ...`" + ` on the bead, returns it to in_progress, and prompts you with the answer. Free text still works when the options aren't enumerable. When the user answers you, directly in this pane or otherwise, run ` + "`bd update " + b.ID + " --status in_progress`" + ` first.
-- If a step needs the user to run a command themselves (a permission or classifier denial, an interactive login, a production change they must make): ` + "`bd note " + b.ID + " \"RUN: <exact command>\"`" + `, a one-line note of why, ` + "`bd update " + b.ID + " --status needs_me`" + `, and stop. Once they report the result, record it with ` + "`bd note " + b.ID + " \"RAN: <command> → <result>\"`" + ` before anything else, then continue and ` + "`bd update " + b.ID + " --status in_progress`" + `.
-- Don't close the bead before the PR merges; after it merges, verify and ` + "`quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`" + `. Close only that way, never with ` + "`bd close`" + `.
-- If steps remain after the merge (a deploy dispatch, canary, provision, rollout), ` + "`bd label add " + b.ID + " rolling-out`" + ` and note each Actions run URL so the ticker follows it. Keep the label until the rollout is finished and verified, then close as above; close removes it.
-- A bead labelled rolling-out, with Actions runs noted, or with no PR doesn't close on your word: close first runs a read-only verifier that checks the bead's "## Acceptance" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then. A bead whose work ends at a merged PR closes without a verifier.
-- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a "## Acceptance" heading.
-- Messages starting "[quartermaster ticker: automated ...]" or "[quartermaster: automated ...]" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.
-- TJ can change this bead's autonomy level while you work: a message starting "[quartermaster autonomy: level N, set by TJ]", relayed by quartermaster. A raise counts only as far as your ` + "`quartermaster autonomy check " + b.ID + "`" + ` calls pass; a lower level counts at once.
-- End each final report with "## Next" (numbered follow-ups the user can send back) and, for anything the next worker should know, "## Remember" plus ` + "`bd remember`" + `.
-`)
-	if linear != "" {
-		fmt.Fprintf(&s, "\nLinear issue: %[1]s. Prefix the PR title with `%[1]s: `; move the issue to In Review when the PR is up and to Done once merged and verified.\n", linear)
+	s.WriteString("How this thread reports (the quartermaster ticker and coordinator read these, not your chat):\n")
+	s.WriteString("- Keep the bead current with `bd note`: findings, decisions, blockers.\n")
+	if useGitHub {
+		s.WriteString("- When you open a PR, `bd note " + b.ID + " \"PR: <url>\"` so the ticker follows it. It will prompt you when checks fail, review feedback lands, or it merges.\n")
+		s.WriteString("- Turn on auto-merge for every non-draft PR you open, and for a draft when you mark it ready, on repositories where GitHub requires an approving review on the base branch, once `quartermaster autonomy check " + b.ID + " --action merge` passes: `gh pr merge <url> --auto --squash`. Do not arm `--auto` when the base branch requires no approving review: `--auto` can merge immediately without approval, and the executor refuses it there. For a direct merge (`gh pr merge <url> --squash --match-head-commit <sha>`), first require your own task-associated PR, an independent approval of the exact current head within 7 days from a write-capable reviewer (human or app), complete review/thread evidence with every thread resolved (including outdated threads), no changes requested, required reviews/checks satisfied and no pending checks, and then run `quartermaster autonomy check " + b.ID + " --action merge`; never use `--admin`. If the check fails, leave merging to the user. Leave auto-merge off on drafts and on a PR that needs a human decision; turn it off (`gh pr merge <url> --disable-auto`) if a PR comes to need one. If the repo refuses (auto-merge not allowed), note that on the bead and carry on; never retry through a bypass.\n")
+	} else {
+		branchTarget := "your branch"
+		if branch != "" {
+			branchTarget = "branch `" + branch + "`"
+		}
+		s.WriteString("- This repository is not using GitHub forge automation: push commits on " + branchTarget + " (once `quartermaster autonomy check " + b.ID + " --class 2` passes) and record your branch, commit SHA, or change-review URL in `bd note " + b.ID + "`.\n")
+		s.WriteString("- Before merging or integrating your branch into the target branch, verify tests and required reviews on the current commit, then run `quartermaster autonomy check " + b.ID + " --action merge`. If the check fails or review is required, stop and leave merging to the user.\n")
 	}
-	s.WriteString(dialBrief(b.ID))
+	s.WriteString("- Do not stop at `needs_me` for routine choices that pass `quartermaster autonomy check`: follow your recommendation, note `AUTO:`, and keep going. Stop at `needs_me` only when the step exceeds your level, requires human-only input (`RUN:`, taste/voice, external people, conflicting/missing evidence), or is `CRITICAL:`. When you do need a human decision: put the exact question and options in a note, run `bd update " + b.ID + " --status needs_me`, and stop. When the decision has enumerated options, write that note as `QUESTION: <question> Recommendation: <n> — <why>`, then `OPTIONS:`, then one `<n>. <option>` line each, then `CLASS: <n> — <step>` (one multi-line note): the user can then answer it by tapping a link, which notes `NEEDS_ME ANSWERED: ...` on the bead, returns it to in_progress, and prompts you with the answer. Free text still works when the options aren't enumerable. When the user answers you, directly in this pane or otherwise, run `bd update " + b.ID + " --status in_progress` first.\n")
+	s.WriteString("- If a step needs the user to run a command themselves (a permission or classifier denial, an interactive login, a production change they must make): `bd note " + b.ID + " \"RUN: <exact command>\"`, a one-line note of why, `bd update " + b.ID + " --status needs_me`, and stop. Once they report the result, record it with `bd note " + b.ID + " \"RAN: <command> → <result>\"` before anything else, then continue and `bd update " + b.ID + " --status in_progress`.\n")
+	if useGitHub {
+		s.WriteString("- Don't close the bead before the PR merges; after it merges, verify and `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`. Close only that way, never with `bd close`.\n")
+		s.WriteString("- If steps remain after the merge (a deploy dispatch, canary, provision, rollout), `bd label add " + b.ID + " rolling-out` and note each Actions run URL so the ticker follows it. Keep the label until the rollout is finished and verified, then close as above; close removes it.\n")
+		s.WriteString("- A bead labelled rolling-out, with Actions runs noted, or with no PR doesn't close on your word: close first runs a read-only verifier that checks the bead's \"## Acceptance\" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then. A bead whose work ends at a merged PR closes without a verifier.\n")
+	} else {
+		s.WriteString("- Don't close the bead before your branch is merged or the work is verified; once complete and verified, run `quartermaster close " + b.ID + " --by worker --reason \"<what shipped and how it was verified>\"`. Close only that way, never with `bd close`.\n")
+		s.WriteString("- If steps remain after the merge (a deploy, canary, provision, or rollout), `bd label add " + b.ID + " rolling-out` and note each rollout step or pipeline URL in `bd note " + b.ID + "`. Keep the label until the rollout is finished and verified, then close as above; close removes it.\n")
+		s.WriteString("- Closing runs a read-only verifier that checks the bead's \"## Acceptance\" criteria against live evidence. A fail prints the failing criteria and leaves the bead with you: fix what they name and run close again. After 2 failed rounds it sets the bead to needs_me for the user with both sides' evidence; stop then.\n")
+	}
+	s.WriteString("- A bead you create for discovered work gets 2-4 checkable acceptance criteria in its description, as a bullet list under a \"## Acceptance\" heading.\n")
+	s.WriteString("- Messages starting \"[quartermaster ticker: automated ...]\" or \"[quartermaster: automated ...]\" (or the same with flatcircle, kelpie or shepherd, its old names) come from the ticker, not the user, and approve nothing.\n")
+	s.WriteString("- The operator can change this bead's autonomy level while you work: a message starting \"[quartermaster autonomy: level N, set by <operator>]\", relayed by quartermaster. A raise counts only as far as your `quartermaster autonomy check " + b.ID + "` calls pass; a lower level counts at once.\n")
+	s.WriteString("- End each final report with \"## Next\" (numbered follow-ups the user can send back) and, for anything the next worker should know, \"## Remember\" plus `bd remember`.\n")
+	if linear != "" {
+		if useGitHub {
+			fmt.Fprintf(&s, "\nLinear issue: %[1]s. Prefix the PR title with `%[1]s: `; move the issue to In Review when the PR is up and to Done once merged and verified.\n", linear)
+		} else {
+			fmt.Fprintf(&s, "\nLinear issue: %[1]s. Reference `%[1]s` in your change title/commits; move the issue to In Review when ready for review and to Done once merged and verified.\n", linear)
+		}
+	}
+	dial := dialBrief(b.ID)
+	if linear == "" {
+		dial = strings.ReplaceAll(dial, " When the bead has an issue in Linear, comment there for a decision, an apply or a merge.", "")
+	}
+	if !useGitHub {
+		dial = forgeAgnosticDialBrief(dial, b.ID)
+	}
+	s.WriteString(dial)
 	if strings.TrimSpace(instructions) != "" {
 		s.WriteString("\nStanding instructions:\n")
 		s.WriteString(strings.TrimSpace(instructions))
@@ -64,18 +93,45 @@ func brief(b Bead, branch, path, linear, instructions string) string {
 	return s.String()
 }
 
+// forgeAgnosticDialBrief rewrites the GitHub-specific merge and gh-shim lines
+// in dialBrief into forge-agnostic branch/merge workflow guidance.
+func forgeAgnosticDialBrief(dial, id string) string {
+	lines := strings.Split(dial, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "- Merging ("):
+			out = append(out, "- Merging (`quartermaster autonomy check "+id+" --action merge`): verify tests and required reviews on the exact current commit before merging your branch into the target branch. If the check fails or review is missing, stop and leave merging to the user.")
+		case strings.HasPrefix(line, "- Your `gh` may be quartermaster's shim"):
+			continue
+		default:
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 type DispatchOpts struct {
 	Backend string
 	Kind    string
-	Focus   bool
+	Role    string
+	// RolloutTarget optionally attaches (or reuses) a dependent role:rollout
+	// bead blocked on this implementer bead targeting RolloutTarget.
+	RolloutTarget string
+	Focus         bool
 	// Host runs the worker there; empty means the bead's host: label, else
 	// local.
 	Host string
 	// Force dispatches to a host that lacks a label the bead needs.
 	Force bool
-	// By is who decided on it: TJ, or the coordinator, which needs the bead's
+	// By is who decided on it: the operator, or the coordinator, which needs the bead's
 	// level to reach dispatch's class.
 	By string
+	// Autoresearch campaign bounds and harness pinning (role:autoresearch only).
+	MaxIterations int
+	SpendUSD      string
+	HarnessDir    string
+	FrozenPaths   []string
 }
 
 // agentsOnHosts lists the agents of every enabled host in parallel. A host
@@ -129,6 +185,18 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		backend = cfg.WorkerBackend
 	}
 	if backend == rpcBackend {
+		if (o.Kind == "" || o.Kind == "pi") && !o.Focus && rpcIDRE.MatchString(id) {
+			bd := Beads{actor: "pi"}
+			if b, err := bd.Show(id); err == nil {
+				lockBead := b
+				if role, rerr := cfg.resolveRoleForBead(b, o.Role); rerr == nil {
+					lockBead = effectiveBeadForAutoresearchLocks(cfg, b, role)
+				}
+				if err := checkDispatchResourceLocks(bd, lockBead, o.Force); err != nil {
+					return "", err
+				}
+			}
+		}
 		return dispatchRPC(cfg, h, id, o)
 	}
 	if backend != "" && backend != "herdr" {
@@ -156,7 +224,21 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			}
 		}
 	}
+	if o.Kind != "" && o.Kind != "auto" && !validKinds[o.Kind] {
+		return "", fmt.Errorf("unknown agent kind %q (%s)", o.Kind, kindList("auto"))
+	}
+	b, err := (Beads{}).Show(id)
+	if err != nil {
+		return "", err
+	}
+	role, err := cfg.resolveRoleForBead(b, o.Role)
+	if err != nil {
+		return "", err
+	}
 	kind := o.Kind
+	if kind == "" {
+		kind = role.Agent
+	}
 	if kind == "" {
 		kind = cfg.WorkerAgent
 	}
@@ -166,22 +248,69 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if !validKinds[kind] {
 		return "", fmt.Errorf("unknown agent kind %q (%s)", kind, kindList("auto"))
 	}
-	bd := Beads{actor: kind}
-	b, err := bd.Show(id)
-	if err != nil {
-		return "", err
+	if kind == "pi" && role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
+		return "", fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
 	}
-	if name, ok := cfg.repoName(b); !ok {
-		return "", fmt.Errorf("%s is labelled %s%s, which is not in repos; fix the label or add the repo", id, repoLabel, name)
+	bd := Beads{actor: kind}
+	if role.Worktree {
+		if rn, ok := cfg.repoName(b); !ok {
+			return "", fmt.Errorf("%s is labelled %s%s, which is not in repos; fix the label or add the repo", id, repoLabel, rn)
+		}
 	}
 	if b.Status == StatusClosed {
 		return "", fmt.Errorf("%s is closed", id)
 	}
-	auto, err := cfg.enforce(b, "dispatch", o.By)
+	if o.RolloutTarget != "" {
+		if err := validateRolloutTarget(o.RolloutTarget); err != nil {
+			return "", fmt.Errorf("--rollout-target: %w", err)
+		}
+		if role.Name != roleImplementer {
+			return "", fmt.Errorf("--rollout-target applies only to implementer dispatches, not role %q", role.Name)
+		}
+	}
+	if err := checkDispatchResourceLocks(bd, effectiveBeadForAutoresearchLocks(cfg, b, role), o.Force); err != nil {
+		return "", err
+	}
+	var (
+		arExtPath      string
+		arExtSHA       string
+		arMaxIter      int
+		arSpendUSD     string
+		arManifestPath string
+	)
+	if role.Name == roleAutoresearch {
+		if kind != "pi" {
+			return "", fmt.Errorf("role %q requires --agent pi, got %q", role.Name, kind)
+		}
+		if !role.Worktree {
+			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
+		}
+		if arExtPath, arExtSHA, err = cfg.resolveAutoresearchExtension(); err != nil {
+			return "", err
+		}
+		if err = validateHarnessDirPreflight(o.HarnessDir); err != nil {
+			return "", err
+		}
+		if arMaxIter, err = cfg.resolveAutoresearchMaxIterations(o.MaxIterations, o.HarnessDir, ""); err != nil {
+			return "", err
+		}
+	}
+	host, err := cfg.hostFor(b, o.Host, o.Force)
 	if err != nil {
 		return "", err
 	}
-	host, err := cfg.hostFor(b, o.Host, o.Force)
+	if !role.Worktree && host != localHost {
+		return "", fmt.Errorf("role %q has worktree = false and runs on %s host only", role.Name, localHost)
+	}
+	if role.Name == roleAutoresearch && host != localHost {
+		return "", fmt.Errorf("role %q runs on %s host only", role.Name, localHost)
+	}
+	var auto string
+	if role.Name == roleAutoresearch {
+		auto, arSpendUSD, err = cfg.enforceAutoresearchDispatch(b, o.SpendUSD, o.By)
+	} else {
+		auto, err = cfg.enforceDispatch(b, role, o.By)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -193,7 +322,11 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if err := cfg.checkSlots(host, listed[host]); err != nil {
 		return "", err
 	}
-	args := cfg.agentArgs(kind, cfg.launchBypass(b, host))
+	roleInstr, err := loadRoleInstructions(role)
+	if err != nil {
+		return "", err
+	}
+	args := cfg.workerArgs(kind, cfg.launchBypass(b, host), role)
 	// Before the worktree and the claim, so a bead wanting an unknown MCP
 	// server leaves nothing behind.
 	mcpExtra, mcpHave, err := cfg.mcpArgs(kind, host, b)
@@ -202,55 +335,125 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	args = append(args, mcpExtra...)
 	if kind == "pi" {
-		// Before the worktree and the claim, so a model pi can't run leaves
-		// nothing behind.
-		if args, err = cfg.piLaunch(host, args, "worker", id); err != nil {
+		// Before the worktree/role dir and the claim, so a model pi can't run
+		// leaves nothing behind.
+		if args, err = cfg.piLaunchForRole(host, args, "worker", id, arExtPath); err != nil {
 			return "", err
 		}
 	}
 	hh := cfg.herdrOn(h, host)
-	repo, _ := cfg.repoOn(host, b)
-	if host != localHost {
-		// An idle host's clone falls behind; cut the worktree from a fresh base.
-		if out, err := cfg.hostExec(host, "git", "-C", repo, "fetch", "origin", cfg.BaseBranch).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("%s: git fetch origin %s in %s: %v: %s", host, cfg.BaseBranch, repo, err, strings.TrimSpace(string(out)))
+	var (
+		opened  Opened
+		branch  string
+		workdir string
+		repoRef string
+	)
+	if role.Worktree {
+		repo, _ := cfg.repoOn(host, b)
+		if host != localHost {
+			// An idle host's clone falls behind; cut the worktree from a fresh base.
+			if out, err := cfg.hostExec(host, "git", "-C", repo, "fetch", "origin", cfg.BaseBranch).CombinedOutput(); err != nil {
+				return "", fmt.Errorf("%s: git fetch origin %s in %s: %v: %s", host, cfg.BaseBranch, repo, err, strings.TrimSpace(string(out)))
+			}
+		}
+		branch = branchFor(cfg.BranchPrefix, b)
+		opened, err = hh.WorktreeCreate(repo, branch, cfg.BaseBranch, name, o.Focus)
+		if err != nil {
+			// A resumed bead already has its branch.
+			var err2 error
+			if opened, err2 = hh.WorktreeOpen(repo, branch, name, o.Focus); err2 != nil {
+				return "", fmt.Errorf("worktree for %s%s: %v; open: %v", branch, onHost(host), err, err2)
+			}
+		}
+		workdir = opened.Path
+	} else {
+		workdir, err = ensureRoleDir(id)
+		if err != nil {
+			return "", fmt.Errorf("role dir for %s: %w", id, err)
+		}
+		opened, err = hh.WorkspaceCreate(workdir, name, o.Focus)
+		if err != nil {
+			return "", fmt.Errorf("workspace for %s (%s): %w", id, workdir, err)
+		}
+		if rn, ok := cfg.repoName(b); ok {
+			if rn != "" {
+				repoRef = cfg.Repos[rn]
+			} else {
+				repoRef = cfg.Repo
+			}
 		}
 	}
-	branch := branchFor(cfg.BranchPrefix, b)
-	opened, err := hh.WorktreeCreate(repo, branch, cfg.BaseBranch, name, o.Focus)
-	if err != nil {
-		// A resumed bead already has its branch.
-		var err2 error
-		if opened, err2 = hh.WorktreeOpen(repo, branch, name, o.Focus); err2 != nil {
-			return "", fmt.Errorf("worktree for %s%s: %v; open: %v", branch, onHost(host), err, err2)
+	if role.Name == roleAutoresearch {
+		_, arManifestPath, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
+			Bead:            id,
+			Workdir:         workdir,
+			HarnessDir:      o.HarnessDir,
+			BaseRef:         cfg.BaseBranch,
+			MaxIterations:   arMaxIter,
+			SpendUSD:        arSpendUSD,
+			ExtensionPath:   arExtPath,
+			ExtensionSHA256: arExtSHA,
+			FrozenPaths:     o.FrozenPaths,
+		})
+		if err != nil {
+			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
 		}
 	}
 	if err := bd.Claim(id); err != nil && b.Status != StatusInProgress {
 		return "", fmt.Errorf("claim %s: %w", id, err)
 	}
 	if err := setHostLabel(bd, b, host); err != nil {
-		return "", fmt.Errorf("label %s %s%s (its worktree is %s%s): %w", id, hostLabel, host, opened.Path, onHost(host), err)
+		return "", fmt.Errorf("label %s %s%s (its dir is %s%s): %w", id, hostLabel, host, workdir, onHost(host), err)
+	}
+	if err := setRoleLabel(bd, b, role.Name); err != nil {
+		return "", fmt.Errorf("label %s %s%s: %w", id, roleLabel, role.Name, err)
+	}
+	if role.Name == roleAutoresearch {
+		if !b.HasLabel(autoresearchRunningLabel) {
+			if err := bd.SetLabel(id, autoresearchRunningLabel, true); err != nil {
+				return "", fmt.Errorf("label %s %s: %w", id, autoresearchRunningLabel, err)
+			}
+		}
+		if cfg.Autoresearch.requireBenchLock() && !b.HasLabel(defaultBenchLockLabel) {
+			if err := bd.SetLabel(id, defaultBenchLockLabel, true); err != nil {
+				return "", fmt.Errorf("label %s %s: %w", id, defaultBenchLockLabel, err)
+			}
+		}
 	}
 	hh.BeadLabel(opened.PaneID, id)
 	tab := firstTab(opened.PaneID)
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.
 	_ = os.Remove(noticePath(host, name))
-	text := brief(b, branch, opened.Path, linearKey(b, cfg.LinearPrefixes), readInstructions())
+	text := briefForRoleWithForge(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	if mcpExtra != nil {
 		if cat, err := cfg.mcpCatalogFor(cfg.repoFor(b)); err == nil {
 			text += mcpBrief(id, mcpHave, cat)
 		}
 	}
-	if _, _, ok := giteaRepo(repo); ok {
+	if _, _, ok := giteaRepo(cfg.repoFor(b)); ok {
 		text = giteaCommands(text)
 	}
 	if auto != "" {
-		// The step is done once the worktree is up; a failed brief still leaves
-		// the dispatch on record.
-		_ = bd.Note(id, fmt.Sprintf("%s dispatched %s%s — quartermaster dispatch", auto, kind, onHost(host)))
+		// The step is done once the worktree/role workspace is up; a failed
+		// brief still leaves the dispatch on record.
+		roleSuffix := ""
+		if role.Name != roleImplementer {
+			if target, terr := rolloutTarget(b); terr == nil && target != "" && role.Name == roleRollout {
+				roleSuffix = " (" + role.Name + ", target " + target + ")"
+			} else {
+				roleSuffix = " (" + role.Name + ")"
+			}
+		}
+		_ = bd.Note(id, fmt.Sprintf("%s dispatched %s%s%s — quartermaster dispatch", auto, kind, roleSuffix, onHost(host)))
 	}
-	env := cfg.agentEnvOn(host, kind)
+	env := cfg.agentEnvOn(host, kind) + " QUARTERMASTER_BEAD=" + shellQuote(id)
+	if role.Name != roleImplementer {
+		env += " QUARTERMASTER_ROLE=" + shellQuote(role.Name)
+	}
+	if arManifestPath != "" {
+		env += " QUARTERMASTER_AUTORESEARCH_MANIFEST=" + shellQuote(arManifestPath)
+	}
 	if host == localHost {
 		// The bead's own socket to the executor and the shims, if one is
 		// running (S1: advisory routing).
@@ -258,6 +461,15 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	_ = hh.Run(opened.PaneID, env)
 	where := opened.PaneID + onHost(host)
+	startedSummary := func() string {
+		if !role.Worktree {
+			return fmt.Sprintf("started %s on %s (%s, role %s, dir %s)", kind, id, where, role.Name, workdir)
+		}
+		if role.Name != roleImplementer {
+			return fmt.Sprintf("started %s on %s (%s, role %s, branch %s)", kind, id, where, role.Name, branch)
+		}
+		return fmt.Sprintf("started %s on %s (%s, branch %s)", kind, id, where, branch)
+	}
 	if err := hh.AgentStart(name, kind, opened.PaneID, args...); err != nil {
 		// A new worktree often opens on the agent's folder-trust prompt. The
 		// ticker delivers the brief once someone answers it.
@@ -268,12 +480,36 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			return "", err
 		}
 		h.Notify("quartermaster: "+id+" is waiting for you", "Answer its startup prompt (folder trust?) in "+where+"; the brief follows.")
-		return fmt.Sprintf("started %s on %s (%s, branch %s); it is at a startup prompt, the brief is queued", kind, id, where, branch), nil
+		summary := startedSummary() + "; it is at a startup prompt, the brief is queued"
+		if o.RolloutTarget != "" {
+			ch, cerr := chainRolloutBead(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
+				Target:      o.RolloutTarget,
+				By:          o.By,
+				SkipEnforce: true,
+			})
+			if cerr != nil {
+				return summary, fmt.Errorf("started worker, but chaining rollout bead failed: %w", cerr)
+			}
+			summary += "; " + ch.Message
+		}
+		return summary, nil
 	}
 	if err := hh.Prompt(name, text); err != nil {
 		return "", fmt.Errorf("brief %s: %w", name, err)
 	}
-	return fmt.Sprintf("started %s on %s (%s, branch %s)", kind, id, where, branch), nil
+	summary := startedSummary()
+	if o.RolloutTarget != "" {
+		ch, cerr := chainRolloutBead(cfg, liveRolloutChainEnv(cfg), id, RolloutChainOpts{
+			Target:      o.RolloutTarget,
+			By:          o.By,
+			SkipEnforce: true,
+		})
+		if cerr != nil {
+			return summary, fmt.Errorf("started worker, but chaining rollout bead failed: %w", cerr)
+		}
+		summary += "; " + ch.Message
+	}
+	return summary, nil
 }
 
 // resolve removes a finished bead's linked worktree and, once its PR merged,
@@ -303,6 +539,20 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 			}
 		}
 	}
+	role, roleErr := cfg.resolveRoleForBead(b, "")
+	_, hasDir := hasRoleDir(id)
+	if hasDir || (roleErr == nil && !role.Worktree) {
+		closeRoleWorkspace(h, agentName(id))
+		rdir, existed, err := removeRoleDir(id)
+		if err != nil {
+			return "", err
+		}
+		execClose(id)
+		if !existed {
+			return "nothing to remove: no role directory for " + id, nil
+		}
+		return "removed role directory " + rdir, nil
+	}
 	repo := cfg.repoFor(b)
 	target, branches, err := linkedWorktree(cfg, h, b)
 	if err != nil {
@@ -331,14 +581,36 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 	}
 	done := []string{"removed worktree " + target.Path}
 	execClose(id)
-	if merged(repo, target.Branch) {
+	if cfg.repoUsesGitHub(repo) {
+		if merged(repo, target.Branch) {
+			if exec.Command("git", "-C", repo, "branch", "-D", target.Branch).Run() == nil {
+				done = append(done, "deleted merged branch "+target.Branch)
+			}
+		} else {
+			done = append(done, "kept branch "+target.Branch+" (no merged PR)")
+		}
+	} else if gitMergedBranch(repo, target.Branch, cfg.BaseBranch) {
 		if exec.Command("git", "-C", repo, "branch", "-D", target.Branch).Run() == nil {
 			done = append(done, "deleted merged branch "+target.Branch)
 		}
 	} else {
-		done = append(done, "kept branch "+target.Branch+" (no merged PR)")
+		done = append(done, "kept branch "+target.Branch+" (not merged into "+cfg.BaseBranch+")")
 	}
 	return strings.Join(done, "; "), nil
+}
+
+// closeRoleWorkspace closes any non-worktree Herdr workspace created for a
+// worktree = false role worker. Never touches a git worktree workspace.
+func closeRoleWorkspace(h Herdr, name string) {
+	wss, err := h.Workspaces()
+	if err != nil {
+		return
+	}
+	for _, ws := range wss {
+		if !ws.HasWorktree && ws.Label == name && ws.ID != "" {
+			_ = h.WorkspaceClose(ws.ID)
+		}
+	}
 }
 
 // linkedWorktree is the linked worktree herdr lists for b's branch, or for its
@@ -378,6 +650,21 @@ func merged(repo, branch string) bool {
 	}
 	out, err := GH{repo: repo}.run("pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--jq", "length")
 	return err == nil && strings.TrimSpace(string(out)) != "0"
+}
+
+func gitMergedBranch(repo, branch, base string) bool {
+	if strings.TrimSpace(branch) == "" {
+		return false
+	}
+	if strings.TrimSpace(base) == "" {
+		base = "main"
+	}
+	for _, ref := range []string{"origin/" + base, base} {
+		if exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", branch, ref).Run() == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // clipboardBead reads a bead id from the Wayland clipboard (y in the board).
@@ -495,6 +782,30 @@ func queueBrief(agent, text string) error { return queueBriefOn(localHost, agent
 
 func queueBriefOn(host, agent, text string) error {
 	return writeAtomic(filepath.Join(outboxDirOn(host), agent+".md"), []byte(text))
+}
+
+// clearQueuedOutbox removes only this agent's queued notices, locally and on
+// every host (including hosts removed from config). It never removes a host
+// directory or another agent's files.
+func clearQueuedOutbox(agent string) error {
+	dirs := []string{outboxDir()}
+	entries, err := os.ReadDir(outboxDir())
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, filepath.Join(outboxDir(), entry.Name()))
+		}
+	}
+	for _, dir := range dirs {
+		for _, suffix := range []string{".md", ".autonomy"} {
+			if err := os.Remove(filepath.Join(dir, agent+suffix)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // moveQueuedBrief follows a renamed agent with its queued brief, which is

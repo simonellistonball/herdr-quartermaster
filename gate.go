@@ -16,10 +16,10 @@ import (
 // an infrastructure preview before applying it. It passes only a plan that
 // creates, updates or reads: any delete, any replace, any operation it does
 // not know, a plan that does not parse, and a plan that differs from the
-// change the worker expected all fail. Failing means stop for TJ, unless
+// change the worker expected all fail. Failing means stop for the operator, unless
 // `quartermaster autonomy check <bead> --class N` passes for the class it
 // prints (docs/design/autonomy-dial.md, D3). A plan it can't parse, or one
-// that differs from --expect, gets no class: stop for TJ.
+// that differs from --expect, gets no class: stop for the operator.
 
 // planSafe are the only operations a plan may contain and still pass: Pulumi
 // step ops and OpenTofu actions alike.
@@ -59,9 +59,10 @@ type PlanCheck struct {
 	// Problems are reasons the plan fails that are not a single change: it
 	// errored, or it differs from what was expected.
 	Problems []string
-	// Target, Prod and Class are set by classify.
+	// Target, Prod, Dev and Class are set by classify.
 	Target string
 	Prod   bool
+	Dev    bool
 	Class  int
 }
 
@@ -74,7 +75,7 @@ func (c *PlanCheck) add(op, typ, name string) {
 	}
 }
 
-// classify sets the plan's impact class on target: 6 or 7 by target; 8 for a
+// classify sets the plan's impact class on target: 5, 6 or 7 by target; 8 for a
 // delete or replace in production, or of a stateful (or untyped) resource
 // anywhere; 7 for one elsewhere; 9 past a.Widespread deletes or for an
 // operation it doesn't know. One plan is one stack, so deletes across stacks
@@ -82,6 +83,7 @@ func (c *PlanCheck) add(op, typ, name string) {
 func (c *PlanCheck) classify(a AutonomyConfig, target string) {
 	c.Target, c.Class = target, a.targetClass(target)
 	c.Prod = c.Class == 7
+	c.Dev = c.Class == 5
 	deletes := 0
 	for _, b := range c.Blocked {
 		switch {
@@ -277,14 +279,14 @@ func renderPlanCheck(c PlanCheck) string {
 	fmt.Fprintf(&s, "plan: %s, %s\n", c.Format, orDash(strings.Join(counts, ", ")))
 	switch {
 	case len(c.Problems) > 0:
-		s.WriteString("REFUSED: no class for this plan; stop for TJ\n")
+		s.WriteString("REFUSED: no class for this plan; stop for the operator\n")
 	case c.ok():
 		fmt.Fprintf(&s, "class: %d (%s)\n", c.Class, targetWord(c))
 		s.WriteString("ok: no delete, replace or unknown operation\n")
 		return s.String()
 	default:
 		fmt.Fprintf(&s, "class: %d (%s)\n", c.Class, targetWord(c))
-		fmt.Fprintf(&s, "BLOCKED: go ahead only if `quartermaster autonomy check <bead> --class %d` passes, else stop for TJ (CRITICAL: delete/replace)\n", c.Class)
+		fmt.Fprintf(&s, "BLOCKED: go ahead only if `quartermaster autonomy check <bead> --class %d` passes, else stop for the operator (CRITICAL: delete/replace)\n", c.Class)
 	}
 	for _, p := range c.Problems {
 		fmt.Fprintf(&s, "- %s\n", p)
@@ -306,6 +308,8 @@ func targetWord(c PlanCheck) string {
 		return "no --target, so production"
 	case c.Prod:
 		return c.Target + ": production"
+	case c.Dev:
+		return c.Target + ": dev"
 	}
 	return c.Target + ": not production"
 }

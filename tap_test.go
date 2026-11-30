@@ -4,8 +4,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -28,8 +32,19 @@ func testTapServer(t *testing.T, f *fakePane, device string) *tapServer {
 }
 
 func tapRequest(s *tapServer, method, token, remoteAddr string) (int, string) {
+	return tapFormRequest(s, method, token, nil, remoteAddr)
+}
+
+func tapFormRequest(s *tapServer, method, token string, form url.Values, remoteAddr string) (int, string) {
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(method, "/tap/"+token, nil)
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req := httptest.NewRequest(method, "/tap/"+token, body)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
 	req.RemoteAddr = remoteAddr
 	s.handler().ServeHTTP(rec, req)
 	return rec.Code, rec.Body.String()
@@ -88,11 +103,15 @@ func TestTapAnswersPromptEndToEnd(t *testing.T) {
 	s := testTapServer(t, f, "iphone181")
 	tok := tapTokenFor(t, s, p, "1")
 
-	// The tap target first shows the actual command; opening it answers nothing.
+	// The tap target first shows the actual command; opening it answers nothing,
+	// and tool approval prompts never gain a free-text input.
 	code, body := tapRequest(s, http.MethodGet, tok, tapPhoneAddr)
 	// The command is the agent's screen text, so it arrives HTML-escaped.
 	if code != http.StatusOK || !strings.Contains(body, "mkdir -p out2 &amp;&amp; touch out2/hello.txt") || !strings.Contains(body, "Answer 1. Yes") {
 		t.Fatalf("confirm page = %d %q", code, body)
+	}
+	if strings.Contains(body, "<textarea") {
+		t.Fatalf("approval prompt confirm page unexpectedly rendered a textarea:\n%s", body)
 	}
 	if len(f.sent) != 0 {
 		t.Fatalf("a GET sent keys: %q", f.sent)
@@ -105,13 +124,32 @@ func TestTapAnswersPromptEndToEnd(t *testing.T) {
 	if len(f.sent) != 1 || !slices.Equal(f.sent[0], []string{"1"}) {
 		t.Fatalf("sent %q", f.sent)
 	}
-	want := "PROMPT ANSWERED: 1 Yes to Bash command: Create out2 directory and touch hello.txt [" + p.Hash + "] by TJ via tap (device iphone181)"
+	want := "PROMPT ANSWERED: 1 Yes to Bash command: Create out2 directory and touch hello.txt [" + p.Hash + "] by human via tap (device iphone181)"
 	if !slices.Equal(f.notes, []string{want}) {
 		t.Fatalf("notes = %q", f.notes)
 	}
 	recs, err := readJournal(time.Time{})
 	if err != nil || len(recs) != 1 || recs[0].Kind != journalPrompt || recs[0].Text != want {
 		t.Fatalf("journal = %+v, err %v", recs, err)
+	}
+}
+
+func TestTapPromptRejectsFreeTextBeforeSpend(t *testing.T) {
+	bash := screen(t, "claude-bash-4.txt")
+	p, _ := parsePrompt(bash)
+	f := &fakePane{screens: []string{bash, screen(t, "claude-idle.txt")}}
+	s := testTapServer(t, f, "iphone181")
+	tok := tapTokenFor(t, s, p, "1")
+
+	if code, body := tapFormRequest(s, http.MethodPost, tok, url.Values{"text": {"extra note"}}, tapPhoneAddr); code != http.StatusBadRequest || !strings.Contains(body, "do not accept free text") {
+		t.Fatalf("prompt free text = %d %q", code, body)
+	}
+	if len(f.sent) != 0 || len(f.notes) != 0 {
+		t.Fatalf("refused free text on prompt acted: sent %q notes %q", f.sent, f.notes)
+	}
+	// Nonce was not spent: a normal tap still answers the prompt.
+	if code, body := tapRequest(s, http.MethodPost, tok, tapPhoneAddr); code != http.StatusOK || !strings.Contains(body, "Answered") {
+		t.Fatalf("normal tap after refusal = %d %q", code, body)
 	}
 }
 
@@ -284,7 +322,7 @@ func TestTapLinksAndEventSuffix(t *testing.T) {
 	tk := Ticker{cfg: cfg, log: log.New(io.Discard, "", 0)}
 	th := Thread{Bead: Bead{ID: "backend-ab12"}, Prompt: &p}
 	suffix := tk.tapEventSuffix(th)
-	if strings.Count(suffix, "/tap/") != len(p.Options) || !strings.Contains(suffix, "tap to answer as TJ") {
+	if strings.Count(suffix, "/tap/") != len(p.Options) || !strings.Contains(suffix, "tap to answer as human") {
 		t.Errorf("event suffix = %q", suffix)
 	}
 	tk.cfg.Tap.Enabled = false
@@ -319,5 +357,80 @@ func TestTapStartServerBindsOnlyTheTailnetAddress(t *testing.T) {
 	defer ln.Close()
 	if got := ln.Addr().String(); got != "127.0.0.1:8642" {
 		t.Errorf("listener = %s", got)
+	}
+}
+
+func TestTailscaleLocalAPIAndCLIFallback(t *testing.T) {
+	sock := socketPath(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/localapi/v0/whois":
+				addr := r.URL.Query().Get("addr")
+				if addr == "100.98.26.119" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"Node":{"Name":"phone-1.example.ts.net."},"UserProfile":{"LoginName":"alice@example.com"}}`))
+					return
+				}
+				http.Error(w, "no node", http.StatusNotFound)
+			case "/localapi/v0/status":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"TailscaleIPs":["fd7a:115c:a1e0::1","100.77.88.99"]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	oldPaths := tailscaleSocketPaths
+	tailscaleSocketPaths = []string{sock}
+	t.Cleanup(func() { tailscaleSocketPaths = oldPaths })
+
+	// Put a failing tailscale binary on PATH so we prove LocalAPI makes zero CLI spawns.
+	binDir := t.TempDir()
+	failScript := "#!/bin/sh\necho 'CLI should not run' >&2\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(binDir, "tailscale"), []byte(failScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	id, err := tailscaleWhois("100.98.26.119")
+	if err != nil || id.Device != "phone-1" || id.User != "alice@example.com" {
+		t.Fatalf("LocalAPI whois = %+v, err=%v", id, err)
+	}
+	ip, err := tailscaleIPv4()
+	if err != nil || ip != "100.77.88.99" {
+		t.Fatalf("LocalAPI ip = %q, err=%v", ip, err)
+	}
+	// Non-200 from live LocalAPI fails closed without invoking CLI.
+	if _, err := tailscaleWhois("100.99.99.99"); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("LocalAPI 404 err = %v, want HTTP 404", err)
+	}
+
+	// When socket is absent, fall back transparently to tailscale CLI.
+	tailscaleSocketPaths = []string{filepath.Join(t.TempDir(), "missing.sock")}
+	cliScript := `#!/bin/sh
+case "$1" in
+  whois) echo '{"Node":{"Name":"cli-phone.example.ts.net."},"UserProfile":{"LoginName":"bob@example.com"}}' ;;
+  ip) echo '100.64.1.2' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tailscale"), []byte(cliScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	idCLI, err := tailscaleWhois("100.64.1.9")
+	if err != nil || idCLI.Device != "cli-phone" || idCLI.User != "bob@example.com" {
+		t.Fatalf("CLI fallback whois = %+v, err=%v", idCLI, err)
+	}
+	ipCLI, err := tailscaleIPv4()
+	if err != nil || ipCLI != "100.64.1.2" {
+		t.Fatalf("CLI fallback ip = %q, err=%v", ipCLI, err)
 	}
 }

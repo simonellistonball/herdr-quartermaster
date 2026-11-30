@@ -7,6 +7,56 @@ import (
 	"strings"
 )
 
+const (
+	trackerNone   = "none"
+	trackerLinear = "linear"
+)
+
+func (c Config) validateTracker() error {
+	switch c.Tracker {
+	case "", trackerNone, trackerLinear:
+		return nil
+	default:
+		return fmt.Errorf("unknown tracker %q (none or linear)", c.Tracker)
+	}
+}
+
+// linearEnabled reports whether Linear issue tracking is enabled for c.
+// Explicit tracker = "none" always disables Linear; tracker = "linear" always
+// enables it; an unset tracker ("") stays enabled only when linear_prefixes or
+// linear_workspace is configured so existing Linear configs remain compatible
+// while fresh and non-Linear setups stay strictly opt-in.
+func (c Config) linearEnabled() bool {
+	switch c.Tracker {
+	case trackerNone:
+		return false
+	case trackerLinear:
+		return true
+	case "":
+		return len(c.LinearPrefixes) > 0 || strings.TrimSpace(c.LinearWorkspace) != ""
+	default:
+		return false
+	}
+}
+
+// linearKey returns b's Linear issue key when Linear tracking is enabled in c,
+// or "" when disabled.
+func (c Config) linearKey(b Bead) string {
+	if !c.linearEnabled() {
+		return ""
+	}
+	return linearKey(b, c.LinearPrefixes)
+}
+
+// linearURL returns the Linear issue URL when Linear tracking is enabled in c,
+// or "" when disabled.
+func (c Config) linearURL(key, notes string) string {
+	if !c.linearEnabled() {
+		return ""
+	}
+	return linearURL(key, notes, c.LinearWorkspace)
+}
+
 var linearToken = regexp.MustCompile(`[A-Z][A-Z0-9]*-\d+`)
 
 var notLinear = []string{"SHA", "UTF", "ISO", "RFC", "HTTP", "TLS"}
@@ -69,7 +119,7 @@ func linearMoves(threads []Thread) []string {
 			continue
 		}
 		switch {
-		case t.PR.State == "MERGED":
+		case t.PR.State == "MERGED" && t.OpenChildren == 0:
 			out = append(out, fmt.Sprintf("%s → Done (PR #%d merged)", t.Linear, t.PR.Number))
 		case t.PR.State == "OPEN" && !t.PR.IsDraft:
 			out = append(out, fmt.Sprintf("%s → In Review (PR #%d open)", t.Linear, t.PR.Number))

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,25 +22,29 @@ import (
 )
 
 type TickerState struct {
-	Threads      map[string]Snapshot   `json:"threads"`
-	LastTick     time.Time             `json:"last_tick"`
-	LastGH       time.Time             `json:"last_gh"`
-	PRs          map[string]PR         `json:"prs"`                  // by bead id, from the last gh pass
-	MergedPRs    map[string][]PR       `json:"merged_prs,omitempty"` // each bead's merged PRs, from the last gh pass
-	Runs         map[string][]Run      `json:"runs"`                 // by bead id, from the last gh pass
-	Noted        map[string]PR         `json:"noted_prs,omitempty"`  // by URL: linked PRs outside the listings, from the last gh pass
-	LastNudge    time.Time             `json:"last_nudge"`
-	Login        string                `json:"login"`
-	GiteaLogins  map[string]string     `json:"gitea_logins,omitempty"` // by host: the user on each Gitea host
-	CoordReady   time.Time             `json:"coord_ready"`
-	CoordSeq     int64                 `json:"coord_seq"`
-	GHFailingFor time.Time             `json:"gh_failing_since"`
-	GHFailingIn  []string              `json:"gh_failing_in"` // repos whose PR listing failed
-	LastVerify   time.Time             `json:"last_verify"`
-	Verified     map[string]VerifyMark `json:"verified"`     // by bead id, from verify passes
-	VerifyRepos  map[string]VerifyRepo `json:"verify_repos"` // by repo path
-	GHLeft       int                   `json:"gh_left"`      // GraphQL points left, as of GHLeftAt
-	GHLeftAt     time.Time             `json:"gh_left_at"`   // when a verify pass last read GHLeft
+	Threads          map[string]Snapshot   `json:"threads"`
+	LastTick         time.Time             `json:"last_tick"`
+	LastGH           time.Time             `json:"last_gh"`
+	PRs              map[string]PR         `json:"prs"`                   // by bead id, from the last gh pass
+	MergedPRs        map[string][]PR       `json:"merged_prs,omitempty"`  // each bead's merged PRs, from the last gh pass
+	Runs             map[string][]Run      `json:"runs"`                  // by bead id, from the last gh pass
+	RunBackoff       map[string]RunBackoff `json:"run_backoff,omitempty"` // backoff for erroring noted runs without a prior snapshot
+	Noted            map[string]PR         `json:"noted_prs,omitempty"`   // by URL: linked PRs outside the listings, from the last gh pass
+	LastNudge        time.Time             `json:"last_nudge"`
+	Login            string                `json:"login"`
+	GiteaLogins      map[string]string     `json:"gitea_logins,omitempty"` // by host: the user on each Gitea host (homelab fork)
+	CoordReady       time.Time             `json:"coord_ready"`
+	CoordSeq         int64                 `json:"coord_seq"`
+	GHFailingFor     time.Time             `json:"gh_failing_since"`
+	GHFailingIn      []string              `json:"gh_failing_in"` // repos whose PR listing failed
+	LastVerify       time.Time             `json:"last_verify"`
+	Verified         map[string]VerifyMark `json:"verified,omitempty"`     // legacy; persisted in verify-state.json
+	VerifyRepos      map[string]VerifyRepo `json:"verify_repos,omitempty"` // legacy; persisted in verify-state.json
+	LastOrphanFinish time.Time             `json:"last_orphan_finish,omitempty"`
+	Orphans          map[string]OrphanMark `json:"orphans,omitempty"`
+	Blockers         BlockerState          `json:"blockers,omitempty"`
+	GHLeft           int                   `json:"gh_left"`    // GraphQL points left, as of GHLeftAt
+	GHLeftAt         time.Time             `json:"gh_left_at"` // when a verify pass last read GHLeft
 	// Intervals are the running ticker's, which a config edit since it
 	// started doesn't change: status measures lateness against these.
 	Intervals *Intervals `json:"intervals,omitempty"`
@@ -51,16 +57,84 @@ type Intervals struct {
 }
 
 func intervalsOf(cfg Config) Intervals {
-	return Intervals{Tick: cfg.tick(), GH: cfg.ghEvery(), Verify: cfg.verifyEvery()}
+	gh := cfg.ghEvery()
+	if !cfg.ghPollingEnabled() {
+		gh = 0
+	}
+	return Intervals{Tick: cfg.tick(), GH: gh, Verify: cfg.verifyEvery()}
 }
 
-func statePath() string { return filepath.Join(stateDir(), "state.json") }
+func statePath() string       { return filepath.Join(stateDir(), "state.json") }
+func verifyStatePath() string { return filepath.Join(stateDir(), "verify-state.json") }
+func heartbeatPath() string   { return filepath.Join(stateDir(), "ticker-heartbeat.json") }
+
+type verifyState struct {
+	Verified    map[string]VerifyMark `json:"verified,omitempty"`
+	VerifyRepos map[string]VerifyRepo `json:"verify_repos,omitempty"`
+}
+
+type tickerHeartbeat struct {
+	LastTick  time.Time  `json:"last_tick"`
+	Intervals *Intervals `json:"intervals,omitempty"`
+}
+
+func loadTickerHeartbeat() (tickerHeartbeat, bool) {
+	var hb tickerHeartbeat
+	b, err := os.ReadFile(heartbeatPath())
+	if err != nil || json.Unmarshal(b, &hb) != nil || hb.LastTick.IsZero() {
+		return tickerHeartbeat{}, false
+	}
+	return hb, true
+}
+
+func saveTickerHeartbeat(lastTick time.Time, iv *Intervals) error {
+	b, err := json.Marshal(tickerHeartbeat{LastTick: lastTick, Intervals: iv})
+	if err != nil {
+		return err
+	}
+	return writeAtomic(heartbeatPath(), b)
+}
+
+// loadVerifyStateInto populates st.Verified and st.VerifyRepos from
+// verify-state.json when present, leaving any legacy state.json verify data
+// intact when verify-state.json has not been migrated yet.
+func loadVerifyStateInto(st *TickerState) {
+	if st == nil {
+		return
+	}
+	b, err := os.ReadFile(verifyStatePath())
+	if err != nil {
+		return
+	}
+	var vs verifyState
+	if json.Unmarshal(b, &vs) == nil {
+		st.Verified = vs.Verified
+		st.VerifyRepos = vs.VerifyRepos
+	}
+}
+
+func saveVerifyState(s TickerState) error {
+	b, err := json.Marshal(verifyState{
+		Verified:    s.Verified,
+		VerifyRepos: s.VerifyRepos,
+	})
+	if err != nil {
+		return err
+	}
+	return writeAtomic(verifyStatePath(), b)
+}
 
 func loadState() TickerState {
 	s := TickerState{Threads: map[string]Snapshot{}, PRs: map[string]PR{}}
 	b, err := os.ReadFile(statePath())
 	if err == nil {
 		_ = json.Unmarshal(b, &s)
+	}
+	if hb, ok := loadTickerHeartbeat(); ok && hb.LastTick.After(s.LastTick) {
+		s.LastTick = hb.LastTick
+		if hb.Intervals != nil {
+			s.Intervals = hb.Intervals
+		}
 	}
 	if s.Threads == nil {
 		s.Threads = map[string]Snapshot{}
@@ -82,45 +156,180 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-func saveState(s TickerState) error {
-	b, err := json.MarshalIndent(s, "", "  ")
+func coreStateBytes(s TickerState) ([]byte, error) {
+	core := s
+	core.LastTick = time.Time{}
+	core.Verified = nil
+	core.VerifyRepos = nil
+	return json.Marshal(core)
+}
+
+func saveCoreState(s TickerState) error {
+	core := s
+	core.Verified = nil
+	core.VerifyRepos = nil
+	b, err := json.Marshal(core)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(statePath(), b)
+	if err := writeAtomic(statePath(), b); err != nil {
+		return err
+	}
+	if err := os.Remove(heartbeatPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func saveState(s TickerState) error {
+	if len(s.Verified) > 0 || len(s.VerifyRepos) > 0 {
+		if err := saveVerifyState(s); err != nil {
+			return err
+		}
+	}
+	return saveCoreState(s)
+}
+
+// tickerStateStore tracks the last persisted state.json snapshot so unchanged
+// ticks skip rewriting state.json and persist only the small heartbeat file.
+type tickerStateStore struct {
+	loaded       bool
+	hasLegacyVer bool
+	diskMtimeNS  int64
+	diskSize     int64
+	lastCore     []byte
+	lastTick     time.Time
+	lastState    TickerState
+}
+
+func (s *tickerStateStore) invalidate() {
+	s.loaded = false
+}
+
+func (s *tickerStateStore) load() TickerState {
+	fi, err := os.Stat(statePath())
+	if s.loaded && err == nil && fi.ModTime().UnixNano() == s.diskMtimeNS && fi.Size() == s.diskSize {
+		return s.lastState
+	}
+	st := loadState()
+	s.hasLegacyVer = len(st.Verified) > 0 || len(st.VerifyRepos) > 0
+	s.lastCore, _ = coreStateBytes(st)
+	s.lastTick = st.LastTick
+	s.lastState = st
+	if err == nil {
+		s.diskMtimeNS = fi.ModTime().UnixNano()
+		s.diskSize = fi.Size()
+		s.loaded = true
+	} else {
+		s.diskMtimeNS = 0
+		s.diskSize = -1
+		s.loaded = false
+	}
+	return st
+}
+
+func (s *tickerStateStore) save(st TickerState) (wroteState bool, err error) {
+	curCore, err := coreStateBytes(st)
+	if err != nil {
+		return false, err
+	}
+	needFull := s.diskSize < 0 || s.hasLegacyVer || !bytes.Equal(curCore, s.lastCore)
+	if needFull {
+		if err := saveState(st); err != nil {
+			return false, err
+		}
+		st.Verified = nil
+		st.VerifyRepos = nil
+		s.hasLegacyVer = false
+		s.lastCore = curCore
+		s.lastTick = st.LastTick
+		s.lastState = st
+		if fi, statErr := os.Stat(statePath()); statErr == nil {
+			s.diskMtimeNS = fi.ModTime().UnixNano()
+			s.diskSize = fi.Size()
+			s.loaded = true
+		} else {
+			s.loaded = false
+		}
+		return true, nil
+	}
+	if !st.LastTick.Equal(s.lastTick) {
+		if err := saveTickerHeartbeat(st.LastTick, st.Intervals); err != nil {
+			return false, err
+		}
+		s.lastTick = st.LastTick
+		s.lastState = st
+	}
+	return false, nil
 }
 
 type Ticker struct {
-	cfg   Config
-	herdr Herdr
-	beads Beads
-	gh    GH
-	log   *log.Logger
-	side  *sidebar
+	cfg            Config
+	herdr          Herdr
+	beads          Beads
+	gh             GH
+	log            *log.Logger
+	side           *sidebar
+	watchEnv       *WatchEnv
+	jobEnv         *JobEnv
+	scheduleEnv    *ScheduleEnv
+	scheduleGate   *scheduleTickerGate
+	orphanEnv      *orphanFinishEnv
+	blockerEnv     *blockerWakeEnv
+	ciRerunEnv     *ciRerunEnv
+	councilEnv     *councilEnv
+	inboxRunnerEnv *inboxRunnerEnv
+	inboxRunnerCtx context.Context
+	inboxRunnerWG  *sync.WaitGroup
+	notifyEnv      *notifyEnv
+	notifyCtx      context.Context
+	notifyWG       *sync.WaitGroup
+	now            func() time.Time
+}
+
+func (t Ticker) clock() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
 }
 
 func newTicker(cfg Config, logger *log.Logger) Ticker {
 	h := newHerdr().on(cfg.coordSocket())
-	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger)}
+	return Ticker{cfg: cfg, herdr: h, beads: Beads{}, gh: GH{repo: cfg.Repo}, log: logger, side: newSidebar(h, cfg.tick(), logger), scheduleGate: &scheduleTickerGate{}}
 }
 
 // gather joins beads, agents and PRs into threads. Only beads a worker could
-// be on (in_progress, needs_me, blocked) are threads.
+// be on (in_progress, needs_me, blocked) are threads, while open child beads
+// are still counted so parent beads with open children are not classified as
+// merged.
 func (t Ticker) gather(st *TickerState, now time.Time) ([]Thread, map[string]Agent, error) {
-	active, err := t.beads.Active()
+	threads, _, agents, _, _, _, _, err := t.gatherAll(st, now)
+	return threads, agents, err
+}
+
+func (t Ticker) gatherAll(st *TickerState, now time.Time) ([]Thread, []Bead, map[string]Agent, bool, map[string]PR, map[string]PR, bool, error) {
+	all, err := t.beads.NonClosed()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, false, nil, nil, false, err
 	}
-	agents, err := t.herdr.Agents()
+	children := openChildCounts(all)
+	var active []Bead
+	for _, b := range all {
+		if isActiveStatus(b.Status) {
+			active = append(active, b)
+		}
+	}
+	agents, agentsComplete, err := t.herdr.observedAgents()
 	if err != nil {
 		// Bead truth is available even if worker transport is not. Return
 		// those observations for desktop alerts only; do not run ordinary
 		// transitions against missing agents or treat them as gone.
 		threads := make([]Thread, len(active))
 		for i, b := range active {
-			threads[i] = Thread{Bead: b}
+			threads[i] = Thread{Bead: b, OpenChildren: children[b.ID]}
 		}
-		return threads, nil, err
+		return threads, all, nil, false, nil, nil, false, err
 	}
 	byName := map[string]Agent{}
 	for _, a := range agents {
@@ -128,43 +337,134 @@ func (t Ticker) gather(st *TickerState, now time.Time) ([]Thread, map[string]Age
 			byName[a.Name] = a
 		}
 	}
-	if now.Sub(st.LastGH) >= t.cfg.ghEvery() {
-		t.refreshPRs(st, active)
-		t.refreshRuns(st, active)
-		st.LastGH = now
+	var freshPRs, knownPRs map[string]PR
+	ghRefreshed := false
+	every := t.cfg.ghEvery()
+	if !t.cfg.forgeEnabled() || every <= 0 {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+	} else if now.Sub(st.LastGH) >= every {
+		ghRepos := t.cfg.githubRepos()
+		if len(ghRepos) == 0 {
+			st.GHFailingIn = nil
+			st.GHFailingFor = time.Time{}
+		} else {
+			ghSet := make(map[string]bool, len(ghRepos))
+			for _, r := range ghRepos {
+				ghSet[r] = true
+			}
+			var ghActive []Bead
+			for _, b := range active {
+				if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
+					ghActive = append(ghActive, b)
+				}
+			}
+			freshPRs, knownPRs = t.refreshPRsFor(st, ghActive, ghRepos)
+			t.refreshRunsFor(st, ghActive, all)
+			st.LastGH = now
+			ghRefreshed = true
+		}
 	}
+	auto := loadAutonomySnapshot(time.Now())
 	threads := make([]Thread, 0, len(active))
 	for _, b := range active {
-		threads = append(threads, threadFor(t.cfg, *st, b, byName))
+		th := threadForAtRaw(t.cfg, *st, b, byName, now, auto)
+		th.OpenChildren = children[b.ID]
+		th.AgentUnknown = !agentsComplete && th.Agent == nil
+		threads = append(threads, th.derive())
 	}
-	return threads, byName, nil
+	return threads, all, byName, agentsComplete, freshPRs, knownPRs, ghRefreshed, nil
 }
 
 // threadFor joins one bead with its agent, by name, and what the last gh pass
 // knows of its PRs and runs.
 func threadFor(cfg Config, st TickerState, b Bead, byName map[string]Agent) Thread {
-	th := Thread{Bead: b, Linear: linearKey(b, cfg.LinearPrefixes)}
-	th.Level = cfg.beadMark(b)
+	return threadForAt(cfg, st, b, byName, time.Now())
+}
+
+func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time) Thread {
+	return threadForAtRaw(cfg, st, b, byName, now, loadAutonomySnapshot(time.Now())).derive()
+}
+
+func threadForAtRaw(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time, auto autonomySnapshot) Thread {
+	th := Thread{Bead: b, Linear: cfg.linearKey(b)}
+	th.Level = auto.beadMark(cfg, b)
 	_, _, th.Gitea = giteaRepo(cfg.repoFor(b))
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a
 	}
-	if pr, ok := st.PRs[b.ID]; ok {
-		th.PR = &pr
-		th.Checks = summarizeChecks(pr.Checks)
-		login := st.Login
-		if host, _, ok := giteaURL(pr.URL); ok {
-			login = st.GiteaLogins[host]
+	if cfg.forgeEnabled() {
+		// PRs already holds the canonical selection with detailed evidence. Do
+		// not promote a light Noted lookup after a failed detail fetch: it would
+		// establish a false zero-review baseline for the next successful pass.
+		if pr, ok := st.PRs[b.ID]; ok {
+			// The ticker reloads its state every tick. Preserve a successful
+			// observation between polls, but never indefinitely (or after a
+			// failed refresh, which clears the gate in gatePRs).
+			if pr.Gate != nil {
+				age := now.Sub(pr.Gate.At)
+				if every := cfg.ghEvery(); every <= 0 || age < 0 || age > 2*every {
+					pr.Gate, pr.DetailsFresh = nil, false
+				}
+			}
+			policy := tickerMergePolicyWithAutonomy(cfg, b, pr, auto)
+			pr.Policy = &policy
+			th.PR = &pr
+			th.Checks = summarizeChecksWith(pr.Checks, cfg.IgnoreChecks)
+			login := st.Login
+			if host, _, ok := giteaURL(pr.URL); ok {
+				login = st.GiteaLogins[host]
+			}
+			th.Reviews = reviewsNotBy(pr.Reviews, login)
+			th.BotReviews = botReviews(pr.Reviews)
 		}
-		th.Reviews = reviewsNotBy(pr.Reviews, login)
-		th.BotReviews = botReviews(pr.Reviews)
+		th.Merged = st.MergedPRs[b.ID]
+		th.Runs = st.Runs[b.ID]
 	}
-	th.Merged = st.MergedPRs[b.ID]
-	th.Runs = st.Runs[b.ID]
-	return th
+	return restoreThreadEvidence(th, st.Threads[b.ID])
 }
 
-func (t Ticker) refreshPRs(st *TickerState, active []Bead) {
+func tickerMergePolicyWithAutonomy(cfg Config, b Bead, pr PR, auto autonomySnapshot) MergePolicy {
+	class, err := cfg.actionClass(b, "merge", "", "")
+	if m := prURL.FindStringSubmatch(pr.URL); m != nil {
+		_, name, _ := strings.Cut(m[1], "/")
+		class = max(class, cfg.Autonomy.MergeClass[name])
+	}
+	level, _ := auto.beadLevel(cfg, b)
+	return mergeTaskPolicy(cfg, b, pr, err == nil && level >= class)
+}
+
+func (t Ticker) refreshPRs(st *TickerState, active []Bead) (map[string]PR, map[string]PR) {
+	if !t.cfg.forgeEnabled() {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+		return nil, nil
+	}
+	ghRepos := t.cfg.githubRepos()
+	if len(ghRepos) == 0 {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+		return nil, nil
+	}
+	ghSet := make(map[string]bool, len(ghRepos))
+	for _, r := range ghRepos {
+		ghSet[r] = true
+	}
+	var ghActive []Bead
+	for _, b := range active {
+		if ghSet[filepath.Clean(t.cfg.repoFor(b))] {
+			ghActive = append(ghActive, b)
+		}
+	}
+	return t.refreshPRsFor(st, ghActive, ghRepos)
+}
+
+func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) (map[string]PR, map[string]PR) {
+	if len(ghRepos) == 0 {
+		st.GHFailingIn = nil
+		st.GHFailingFor = time.Time{}
+		return nil, nil
+	}
 	if st.Login == "" && t.cfg.followsGitHub() {
 		st.Login = t.gh.Login()
 	}
@@ -178,21 +478,12 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) {
 			}
 		}
 	}
-	mine := map[string][]PR{}
-	st.GHFailingIn = nil
-	for _, repo := range t.cfg.allRepos() {
-		prs, err := GH{repo: repo}.Mine()
-		if err != nil {
-			t.log.Printf("gh %s: %v", repo, err)
-			st.GHFailingIn = append(st.GHFailingIn, repo)
-			continue
-		}
-		mine[repo] = prs
-	}
+	mine, failingIn := t.mineRepos(ghRepos)
+	st.GHFailingIn = failingIn
 	if len(st.GHFailingIn) == 0 {
 		st.GHFailingFor = time.Time{}
 	} else if st.GHFailingFor.IsZero() {
-		st.GHFailingFor = time.Now()
+		st.GHFailingFor = t.clock()
 	}
 	inList := map[string]PR{}
 	for _, list := range mine {
@@ -202,17 +493,91 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) {
 	}
 	noted := t.notedPRs(st, active, mine, inList)
 	owner := prOwner(t.cfg, active, mine)
-	// Each bead costs a gh pr view or two; run them a few at a time so a pass
-	// over dozens of beads doesn't take a minute.
 	found := make([]*PR, len(active))
 	merged := make([][]PR, len(active))
-	eachLimit(len(active), ghParallel, func(i int) {
-		pr, m, ok := t.beadPR(st, active[i], mine, inList, noted, owner)
-		if ok {
-			found[i] = &pr
+	if hc := t.gh.httpClient(); hc != nil {
+		type selection struct {
+			pr         PR
+			ok         bool
+			listed     bool
+			needDetail bool
 		}
-		merged[i] = m
-	})
+		sels := make([]selection, len(active))
+		var openURLs []string
+		seenURL := map[string]bool{}
+		for i, b := range active {
+			own, listed := repoPRs(t.cfg, b, mine)
+			if !listed {
+				old, ok := st.PRs[b.ID]
+				old.Gate, old.DetailsFresh = nil, false // cached details are not merge evidence
+				if ok {
+					found[i] = &old
+				}
+				merged[i] = st.MergedPRs[b.ID]
+				continue
+			}
+			byURL := map[string]PR{}
+			for _, u := range NotedPRs(b.Notes) {
+				if pr, ok := inList[u]; ok {
+					byURL[u] = pr
+				} else if pr, ok := noted[u]; ok {
+					byURL[u] = pr
+				}
+			}
+			pr, m, ok := prForBead(b, t.cfg.BranchPrefix, own, byURL, owner)
+			merged[i] = m
+			sels[i] = selection{pr: pr, ok: ok, listed: true, needDetail: ok && pr.State == "OPEN"}
+			if sels[i].needDetail && !seenURL[pr.URL] {
+				seenURL[pr.URL] = true
+				openURLs = append(openURLs, pr.URL)
+			} else if ok && !sels[i].needDetail {
+				found[i] = &pr
+			}
+		}
+		var details map[string]PR
+		var detailErrs map[string]error
+		if len(openURLs) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*ghHTTPTimeout)
+			details, detailErrs = hc.ViewDetails(ctx, openURLs)
+			cancel()
+		}
+		for i, b := range active {
+			if !sels[i].needDetail {
+				continue
+			}
+			pr := sels[i].pr
+			full, ok := details[pr.URL]
+			err := detailErrs[pr.URL]
+			if ok && err == nil && !full.botReviewsResolved {
+				err = t.gh.MarkBotReviews(&full)
+			}
+			if ok && err == nil {
+				full.DetailsFresh = true
+				found[i] = &full
+				continue
+			}
+			if err == nil {
+				err = fmt.Errorf("missing PR detail")
+			}
+			t.log.Printf("gh pr view %d: %v", pr.Number, err)
+			old, hasOld := st.PRs[b.ID]
+			if !hasOld || old.Number != pr.Number {
+				continue
+			}
+			old.Gate, old.DetailsFresh = nil, false
+			found[i] = &old
+		}
+	} else {
+		// CLI fallback: each bead costs a gh pr view or two; run them a few at a
+		// time so a pass over dozens of beads doesn't take a minute.
+		eachLimit(len(active), ghParallel, func(i int) {
+			pr, m, ok := t.beadPR(st, active[i], mine, inList, noted, owner)
+			if ok {
+				found[i] = &pr
+			}
+			merged[i] = m
+		})
+	}
 	prs := map[string]PR{}
 	st.MergedPRs = map[string][]PR{}
 	for i, b := range active {
@@ -223,8 +588,113 @@ func (t Ticker) refreshPRs(st *TickerState, active []Bead) {
 			st.MergedPRs[b.ID] = merged[i]
 		}
 	}
-	t.gatePRs(st.PRs, prs)
+	t.gatePRs(prs)
 	st.PRs = prs
+	fresh := map[string]PR{}
+	mergePRMap(fresh, inList)
+	mergePRMap(fresh, noted)
+	known := map[string]PR{}
+	mergePRMap(known, fresh)
+	for _, list := range st.MergedPRs {
+		for _, p := range list {
+			if p.URL != "" {
+				mergePRMap(known, map[string]PR{p.URL: p})
+			}
+		}
+	}
+	for _, p := range st.PRs {
+		if p.URL != "" {
+			mergePRMap(known, map[string]PR{p.URL: p})
+		}
+	}
+	return fresh, known
+}
+
+// mineRepos fetches each repository's authored PRs with bounded concurrency.
+// When direct HTTP/2 transport is active, repositories are batched into small
+// GraphQL queries run concurrently over a pooled HTTP/2 connection; otherwise
+// it runs bounded-parallel `gh pr list` subprocesses. Failure ordering matches
+// ghRepos deterministically.
+func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
+	mine := make(map[string][]PR, len(ghRepos))
+	var failingIn []string
+	if len(ghRepos) == 0 {
+		return mine, nil
+	}
+
+	if hc := t.gh.httpClient(); hc != nil {
+		refs := make([]ghRepoRef, len(ghRepos))
+		resolveErrs := make([]error, len(ghRepos))
+		eachLimit(len(ghRepos), ghParallel, func(i int) {
+			refs[i], resolveErrs[i] = hc.resolveRepo(ghRepos[i])
+		})
+		resolved := make(map[string]ghRepoRef, len(ghRepos))
+		var unresolved []int
+		for i, repo := range ghRepos {
+			if resolveErrs[i] == nil {
+				resolved[repo] = refs[i]
+			} else {
+				unresolved = append(unresolved, i)
+			}
+		}
+		var got map[string][]PR
+		var errs map[string]error
+		if len(resolved) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*ghHTTPTimeout)
+			got, errs = hc.MineBatch(ctx, resolved)
+			cancel()
+		}
+		fbPRs := make([][]PR, len(unresolved))
+		fbErrs := make([]error, len(unresolved))
+		if len(unresolved) > 0 {
+			if t.gh.http != nil {
+				for j, idx := range unresolved {
+					fbErrs[j] = resolveErrs[idx]
+				}
+			} else {
+				eachLimit(len(unresolved), ghParallel, func(j int) {
+					fbPRs[j], fbErrs[j] = GH{repo: ghRepos[unresolved[j]]}.Mine()
+				})
+			}
+		}
+		fbIdx := make(map[int]int, len(unresolved))
+		for j, idx := range unresolved {
+			fbIdx[idx] = j
+		}
+		for i, repo := range ghRepos {
+			if j, isFB := fbIdx[i]; isFB {
+				if fbErrs[j] != nil {
+					t.log.Printf("gh %s: %v", repo, fbErrs[j])
+					failingIn = append(failingIn, repo)
+					continue
+				}
+				mine[repo] = fbPRs[j]
+				continue
+			}
+			if err := errs[repo]; err != nil {
+				t.log.Printf("gh %s: %v", repo, err)
+				failingIn = append(failingIn, repo)
+				continue
+			}
+			mine[repo] = got[repo]
+		}
+		return mine, failingIn
+	}
+
+	results := make([][]PR, len(ghRepos))
+	errs := make([]error, len(ghRepos))
+	eachLimit(len(ghRepos), ghParallel, func(i int) {
+		results[i], errs[i] = GH{repo: ghRepos[i]}.Mine()
+	})
+	for i, repo := range ghRepos {
+		if errs[i] != nil {
+			t.log.Printf("gh %s: %v", repo, errs[i])
+			failingIn = append(failingIn, repo)
+			continue
+		}
+		mine[repo] = results[i]
+	}
+	return mine, failingIn
 }
 
 // beadPR is the PR b is delivered through, in full detail when open, and b's
@@ -234,6 +704,7 @@ func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, no
 	own, listed := repoPRs(t.cfg, b, mine)
 	if !listed {
 		old, ok := st.PRs[b.ID]
+		old.Gate, old.DetailsFresh = nil, false // cached details are not merge evidence
 		return old, st.MergedPRs[b.ID], ok
 	}
 	byURL := map[string]PR{}
@@ -249,10 +720,11 @@ func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, no
 		return pr, merged, ok
 	}
 	full, err := t.gh.View(pr.URL, true)
-	if err == nil {
+	if err == nil && !full.botReviewsResolved {
 		err = t.gh.MarkBotReviews(&full)
 	}
 	if err == nil {
+		full.DetailsFresh = true
 		return full, merged, true
 	}
 	t.log.Printf("gh pr view %d: %v", pr.Number, err)
@@ -262,6 +734,7 @@ func (t Ticker) beadPR(st *TickerState, b Bead, mine map[string][]PR, inList, no
 		// the next good pass see every existing review as new.
 		return PR{}, merged, false
 	}
+	old.Gate, old.DetailsFresh = nil, false
 	return old, merged, true
 }
 
@@ -335,34 +808,36 @@ func eachLimit(n, limit int, f func(int)) {
 }
 
 // gatePRs fetches, in one query, the merge gate of every PR that is otherwise
-// mergeable. When the query fails a PR keeps the threads it had at the same
-// head, its approvals still aged against now; without a gate it is not ready
-// to merge.
-func (t Ticker) gatePRs(old, prs map[string]PR) {
+// mergeable or a candidate for ready_for_review. A failed query clears the
+// gate; cached approvals or thread counts are not evidence that the current PR
+// is still safe to merge or free of unresolved review threads.
+func (t Ticker) gatePRs(prs map[string]PR) {
+	if !t.cfg.forgeEnabled() {
+		applyGates(prs, nil)
+		return
+	}
 	var want []PR
 	for _, pr := range prs {
-		if mergeable(&pr, summarizeChecks(pr.Checks)) {
+		c := summarizeChecksWith(pr.Checks, t.cfg.IgnoreChecks)
+		if pr.DetailsFresh && (mergeable(&pr, c) || reviewGateCandidate(&pr, c)) {
 			want = append(want, pr)
 		}
 	}
 	if len(want) == 0 {
+		applyGates(prs, nil)
 		return
 	}
-	now := time.Now()
+	now := t.clock()
 	gates, err := t.gh.Gates(want, now)
 	if err != nil {
 		t.log.Printf("gh merge gates: %v", err)
 	}
-	applyGates(old, prs, gates, err != nil, now)
+	applyGates(prs, gates)
 }
 
-func applyGates(old, prs map[string]PR, gates map[string]MergeGate, failed bool, now time.Time) {
+func applyGates(prs map[string]PR, gates map[string]MergeGate) {
 	for id, pr := range prs {
-		if g, ok := gates[pr.URL]; ok {
-			pr.Gate = &g
-		} else if failed && old[id].Gate != nil && old[id].Gate.Head == pr.HeadSHA {
-			g := *old[id].Gate
-			g.At = now
+		if g, ok := gates[pr.URL]; ok && pr.DetailsFresh {
 			pr.Gate = &g
 		} else {
 			pr.Gate = nil
@@ -400,13 +875,14 @@ func rank(g Group, id string) string { return fmt.Sprintf("%d-%s", int(g), id) }
 // once runs one pass: sidebar rows, events, prompts to threads, a nudge to the
 // coordinator, and closing up beads that left the active set.
 func (t Ticker) once(st *TickerState) error {
-	now := time.Now()
-	threads, agents, err := t.gather(st, now)
+	now := t.clock()
+	threads, allBeads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, err := t.gatherAll(st, now)
 	if err != nil {
 		if threads != nil { // canonical Beads read succeeded; agents are unknown
-			if notifyErr := reconcileDesktop(threads, now, submitDesktop); notifyErr != nil {
+			if notifyErr := reconcileDesktopWith(threads, nil, t.cfg.Desktop, now, submitDesktopMessage); notifyErr != nil {
 				t.log.Printf("desktop notifications: %v", notifyErr)
 			}
+			t.reconcileNotify(threads, nil, now)
 		}
 		return err
 	}
@@ -434,13 +910,30 @@ func (t Ticker) once(st *TickerState) error {
 		}
 	}
 	relaunch := t.launchMismatch(threads)
-	for _, name := range deliverOutbox(t.cfg, t.herdr, agents, needsMe, relaunch) {
-		t.log.Printf("delivered queued brief to %s", name)
+	// Remove departed workers' notices before delivery, not just at the end
+	// of this pass when leftActive clears their sidebar rows.
+	outboxReady := true
+	for id := range st.Threads {
+		if _, active := needsMe[agentName(id)]; !active {
+			if err := clearQueuedOutbox(agentName(id)); err != nil {
+				t.log.Printf("outbox %s: %v", id, err)
+				outboxReady = false
+			}
+		}
+	}
+	// Failed cleanup holds delivery, but must not halt inbox reconciliation
+	// or the other ticker work. leftActive keeps failed snapshots for retry.
+	if outboxReady {
+		for _, name := range deliverOutbox(t.cfg, t.herdr, agents, needsMe, relaunch) {
+			t.log.Printf("delivered queued brief to %s", name)
+		}
 	}
 	var rows []sidebarRow
 	var alertThreads []Thread
+	var desktopMilestones []desktopMilestone
 	current := map[string]bool{}
-	for _, th := range threads {
+	promptedThisTick := map[string]bool{}
+	for i, th := range threads {
 		id := th.Bead.ID
 		current[id] = true
 		prev, seen := st.Threads[id]
@@ -456,22 +949,64 @@ func (t Ticker) once(st *TickerState) error {
 				t.log.Printf("%s woke at needs_me with no prompt since %s; not a resume", id, prev.ReadySince.Format(time.RFC3339))
 			}
 		}
-		out := transitionDebounced(th, prev, !seen, now, t.cfg.promptDebounce(), t.cfg.promptFlap())
+		th = th.derive()
+		opts := transitionOpts{
+			debounce:   t.cfg.promptDebounce(),
+			flap:       t.cfg.promptFlap(),
+			reviewBump: t.cfg.reviewBumpAfter(),
+		}
+		out := transitionWith(th, prev, !seen, now, opts)
 		if out.Resume {
 			if err := t.resume(id); err != nil {
 				t.log.Printf("resume %s: %v", id, err)
 			} else {
 				t.log.Printf("resumed %s: its agent went back to work after needs_me", id)
 				th.Bead.Status = StatusInProgress
+				th = th.derive()
 			}
 		}
-		snap := snapshotDebounced(th, prev, now, t.cfg.promptDebounce(), t.cfg.promptFlap(), !seen)
+		threads[i] = th
+		snap := snapshotWith(th, prev, now, opts, !seen)
+		if out.Resume {
+			// transition saw needs_me and withheld ready events. A
+			// successful resume must not baseline them away before next pass.
+			snap.ReadyKey = ""
+			snap.ReviewReadyKey = prev.ReviewReadyKey
+			snap.ReviewReadyAt = prev.ReviewReadyAt
+			snap.ReviewReadyReviews = prev.ReviewReadyReviews
+			snap.ReviewReadyReviewed = prev.ReviewReadyReviewed
+			snap.ReviewBumpKey = prev.ReviewBumpKey
+		}
 		t.journalAuto(th, prev, seen, &snap, now)
-		snap.Pending = append(snap.Pending, out.Prompts...)
+		ciRes := t.handleCIRerun(th, prev, !seen, ghRefreshed, hasEventKind(out.Events, EventFailing), &snap, now)
+		for _, p := range out.Prompts {
+			if ciRes.SuppressFailing && isFailingChecksPrompt(p) {
+				continue
+			}
+			snap.Pending = append(snap.Pending, p)
+		}
+		if ciRes.FailingPrompt != "" {
+			snap.Pending = append(snap.Pending, ciRes.FailingPrompt)
+		}
 		t.relaunch(th, &snap, relaunch[agentName(id)], now)
+		stallGuard := t.stallGuardFor(th, prev, relaunch[agentName(id)] || snap.Relaunch)
+		stallPlan := planStallRetry(t.cfg.StallRetry, th, prev, !seen, now, stallGuard)
+		var threadEvents []Event
 		for _, e := range out.Events {
+			if stallPlan.SuppressFinished && e.Kind == EventFinished {
+				continue
+			}
+			if ciRes.SuppressFailing && e.Kind == EventFailing {
+				continue
+			}
+			threadEvents = append(threadEvents, e)
+		}
+		if ciRes.EmitFailing != nil {
+			threadEvents = append(threadEvents, *ciRes.EmitFailing)
+		}
+		for _, e := range threadEvents {
 			// A parsable approval prompt's event carries its tap links, so
-			// what the coordinator relays to TJ is tappable as it stands;
+			// what the coordinator relays to the operator is tappable as it stands;
 			// a needs_me OPTIONS question's event carries its own.
 			if e.Kind == EventNeedsYou && th.Prompt != nil {
 				e.Summary += t.tapEventSuffix(th)
@@ -483,11 +1018,13 @@ func (t Ticker) once(st *TickerState) error {
 			}
 		}
 		alertThreads = append(alertThreads, th)
+		desktopMilestones = append(desktopMilestones, transitionMilestones(th, prev, !seen)...)
 		if out.Notify && desktopReason(th) == "" && classify(th) != GroupNeedsYou {
 			if err := t.herdr.Notify(fmt.Sprintf("%s: %s", id, classify(th)), shortTitle(th.Bead.Title, 60)); err != nil {
 				t.log.Printf("desktop notification submission failed: %v", err)
 			}
 		}
+		pendingDelivered := false
 		if th.Agent != nil {
 			// A needs_me thread waits on the user; typing into it would look like
 			// an answer and resume it. Its prompts wait until it is answered.
@@ -500,16 +1037,28 @@ func (t Ticker) once(st *TickerState) error {
 					t.log.Printf("prompted %s (%d item(s))", id, len(snap.Pending))
 					snap.Pending = nil
 					snap.ReadySince = time.Time{}
+					pendingDelivered = true
+					promptedThisTick[id] = true
 				}
 			}
+		}
+		if t.applyStallRetry(th, &snap, stallPlan, pendingDelivered, now) {
+			promptedThisTick[id] = true
+		}
+		if th.Agent != nil {
 			tokens := map[string]string{"sh_state": stateLine(th), "sh_rank": rank(classify(th), id)}
 			rows = append(rows, sidebarRow{Name: id, Pane: th.Agent.PaneID, Tokens: tokens})
 		}
 		st.Threads[id] = snap
 	}
-	if err := reconcileDesktop(alertThreads, now, submitDesktop); err != nil {
+	if err := reconcileInbox(alertThreads, t.beads.Show); err != nil {
+		t.log.Printf("inbox reconciliation: %v", err)
+	}
+	if err := reconcileDesktopWith(alertThreads, desktopMilestones, t.cfg.Desktop, now, submitDesktopMessage); err != nil {
 		t.log.Printf("desktop notifications: %v", err)
 	}
+	t.reconcileNotify(alertThreads, desktopMilestones, now)
+	watchOutcomes := t.checkWatches(threads, agents, now)
 	if coord, ok := agents[t.cfg.CoordinatorName]; ok {
 		inbox, _ := readInbox()
 		tokens := map[string]string{"sh_rank": coordinatorRank, "sh_state": coordinatorLine(threads, len(inbox))}
@@ -527,8 +1076,37 @@ func (t Ticker) once(st *TickerState) error {
 	if verifyDue(t.cfg, *st, now) {
 		t.verify(st, now)
 	}
-	t.nudgeCoordinator(st, agents, now)
+	if orphanFinishDue(t.cfg, *st, now) {
+		t.orphanFinish(st, allBeads, agents, agentsComplete, now)
+	}
+	t.checkBlockers(st, allBeads, threads, agents, agentsComplete, freshPRs, knownPRs, ghRefreshed, promptedThisTick, relaunch, watchOutcomes, now)
+	t.checkReviewLoops(threads, now)
+	t.reconcileCouncils(now)
+	t.advanceWorkflows(st, threads, now)
+	t.processJobs(st, threads, agents, now)
+	t.checkSchedules(allBeads, now)
+	piCoordStatus := t.nudgeCoordinator(st, agents, now)
+	t.triggerInboxRunnerWithStatus(st, agents, piCoordStatus, now)
 	return nil
+}
+
+func (t Ticker) reconcileNotify(threads []Thread, milestones []desktopMilestone, now time.Time) {
+	var env notifyEnv
+	if t.notifyEnv != nil {
+		env = *t.notifyEnv
+	} else {
+		env = liveNotifyEnv(t.cfg, t.log.Printf)
+	}
+	if env.logf == nil && t.log != nil {
+		env.logf = t.log.Printf
+	}
+	ctx := t.notifyCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := reconcileNotifyWith(ctx, t.cfg, env, threads, milestones, now, t.notifyWG); err != nil {
+		t.log.Printf("notifications: %v", err)
+	}
 }
 
 // launchMismatch is the ready workers, by agent name, whose launch mode no
@@ -538,9 +1116,11 @@ func (t Ticker) once(st *TickerState) error {
 func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 	out := map[string]bool{}
 	cats := mcpCatalogs{}
+	var auto autonomySnapshot
+	haveAuto := false
 	for _, th := range threads {
 		a := th.Agent
-		// A needs_me worker waits on TJ, and typing /exit into it would read as
+		// A needs_me worker waits on the operator, and typing /exit into it would read as
 		// an answer; it relaunches once answered and idle again.
 		if a == nil || !agentReady(a) || th.Bead.Status == StatusNeedsMe {
 			continue
@@ -555,7 +1135,12 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 			t.log.Printf("launch mode of %s: %v", th.Bead.ID, err)
 			continue
 		}
-		if len(args) > 0 && launchedWith(argv, args) != t.cfg.launchBypass(th.Bead, localHost) {
+		if !haveAuto {
+			auto = loadAutonomySnapshot(time.Now())
+			haveAuto = true
+		}
+		lvl, _ := auto.beadLevel(t.cfg, th.Bead)
+		if len(args) > 0 && launchedWith(argv, args) != (lvl == 9) {
 			out[a.Name] = true
 		}
 		if checkMCP {
@@ -598,7 +1183,7 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 		}
 		// The relaunch carries out a level change already made, so a lowered
 		// level must not block it.
-		if _, err := resume(t.cfg, t.herdr, []string{id}, "", "TJ"); err != nil {
+		if _, err := resume(t.cfg, t.herdr, []string{id}, "", t.cfg.operatorName()); err != nil {
 			t.log.Printf("relaunch %s: %v", id, err)
 			_ = t.beads.Note(id, "quartermaster could not relaunch the worker "+mode+" bypass args after it exited: "+err.Error()+"; `quartermaster resume "+id+"`")
 			return
@@ -667,6 +1252,10 @@ func (t Ticker) resume(id string) error {
 // leftActive handles a bead that is no longer in_progress/needs_me/blocked:
 // usually closed by its thread after the PR merged.
 func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map[string]Agent, now time.Time) {
+	if err := clearQueuedOutbox(agentName(id)); err != nil {
+		t.log.Printf("outbox %s: %v", id, err)
+		return // keep the snapshot so the next pass retries cleanup
+	}
 	b, err := t.beads.Show(id)
 	if err != nil {
 		t.log.Printf("show %s: %v", id, err)
@@ -683,36 +1272,130 @@ func (t Ticker) leftActive(st *TickerState, id string, prev Snapshot, agents map
 			summary += fmt.Sprintf(" after PR #%d merged", prev.PRNumber)
 		}
 		// The coordinator may have resolved it before this pass saw it close.
-		wt, _, werr := linkedWorktree(t.cfg, t.herdr, b)
-		if lvl, _ := t.cfg.beadLevel(b, autonomyStopped()); werr == nil && wt == nil {
-			summary += "; its worktree is already removed"
-		} else if lvl >= classHousekeeping && prev.PRState == "MERGED" && (!hasAgent || agentReady(&a)) {
-			if res, err := resolve(t.cfg, t.herdr, id, false); err != nil {
-				summary += "; auto-resolve failed: " + err.Error()
+		if role, rerr := t.cfg.resolveRoleForBead(b, ""); rerr == nil && !role.Worktree {
+			if _, ok := hasRoleDir(id); ok {
+				summary += fmt.Sprintf("; run `quartermaster resolve %s` to remove its role directory", id)
 			} else {
-				summary += "; " + res
+				summary += "; its role directory is already removed"
 			}
 		} else {
-			summary += fmt.Sprintf("; run `quartermaster resolve %s` to remove its worktree", id)
+			wt, _, werr := linkedWorktree(t.cfg, t.herdr, b)
+			if lvl, _ := t.cfg.beadLevel(b, autonomyStopped()); werr == nil && wt == nil {
+				summary += "; its worktree is already removed"
+			} else if lvl >= classHousekeeping && prev.PRState == "MERGED" && (!hasAgent || agentReady(&a)) {
+				if res, err := resolve(t.cfg, t.herdr, id, false); err != nil {
+					summary += "; auto-resolve failed: " + err.Error()
+				} else {
+					summary += "; " + res
+				}
+			} else {
+				summary += fmt.Sprintf("; run `quartermaster resolve %s` to remove its worktree", id)
+			}
 		}
 		_ = writeEvent(Event{Bead: id, Kind: "closed", Summary: summary, At: now})
 	}
 	delete(st.Threads, id)
 }
 
-func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now time.Time) {
+func (t Ticker) checkWatches(threads []Thread, agents map[string]Agent, now time.Time) []watchCheckOutcome {
+	var env WatchEnv
+	if t.watchEnv != nil {
+		env = *t.watchEnv
+	} else {
+		env = liveWatchEnv(t.cfg, t.herdr)
+	}
+	if env.Now == nil {
+		env.Now = func() time.Time { return now }
+	}
+	if env.Logf == nil {
+		env.Logf = t.log.Printf
+	}
+	outcomes, err := runWatchesPass(t.cfg, env, threads, agents, "", false)
+	if err != nil {
+		t.log.Printf("watches: %v", err)
+		return nil
+	}
+	for _, o := range outcomes {
+		switch o.Action {
+		case "triggered":
+			t.log.Printf("watch %s (%s) triggered: %s", o.Watch.ID, o.Watch.Bead, o.Watch.Evidence)
+		case "expired":
+			t.log.Printf("watch %s (%s) expired", o.Watch.ID, o.Watch.Bead)
+		case "retired":
+			t.log.Printf("watch %s (%s) retired: %s", o.Watch.ID, o.Watch.Bead, o.Watch.Evidence)
+		case "error":
+			t.log.Printf("watch %s (%s) error (%d): %v", o.Watch.ID, o.Watch.Bead, o.Watch.ConsecutiveErrors, o.Err)
+		}
+	}
+	return outcomes
+}
+
+func (t Ticker) checkSchedules(allBeads []Bead, now time.Time) {
+	if len(t.cfg.Schedules) == 0 {
+		return
+	}
+	var anchor time.Time
+	if t.scheduleGate != nil {
+		if !t.scheduleGate.lastAttempt.IsZero() && now.Sub(t.scheduleGate.lastAttempt) < time.Minute {
+			return
+		}
+		anchor = t.scheduleGate.lastSuccess
+		t.scheduleGate.lastAttempt = now
+	}
+	var env ScheduleEnv
+	if t.scheduleEnv != nil {
+		env = *t.scheduleEnv
+	} else {
+		env = liveScheduleEnv(t.cfg, t.herdr)
+	}
+	if env.now == nil {
+		env.now = func() time.Time { return now }
+	}
+	if env.logf == nil && t.log != nil {
+		env.logf = t.log.Printf
+	}
+	results, err := evaluateSchedulePass(t.cfg, env, allBeads, true, "", false, false, "ticker", anchor)
+	if err != nil {
+		if t.log != nil {
+			t.log.Printf("schedules: %v", err)
+		}
+		return
+	}
+	if t.scheduleGate != nil {
+		t.scheduleGate.lastSuccess = now
+	}
+	if t.log == nil {
+		return
+	}
+	for _, r := range results {
+		switch r.Outcome {
+		case scheduleOutcomeCreated:
+			t.log.Printf("schedule %s created %s", r.Name, r.BeadID)
+		case scheduleOutcomeDispatched:
+			t.log.Printf("schedule %s dispatched %s", r.Name, r.BeadID)
+		case scheduleOutcomeSkippedActive:
+			t.log.Printf("schedule %s skipped (active %s)", r.Name, r.ActiveBead)
+		case scheduleOutcomeAutonomyDenied:
+			t.log.Printf("schedule %s created %s (auto_dispatch denied: %s)", r.Name, r.BeadID, r.Reason)
+		case scheduleOutcomeError:
+			t.log.Printf("schedule %s error: %s", r.Name, r.Error)
+		}
+	}
+}
+
+func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now time.Time) *piCoordinatorStatus {
 	coord, ok := agents[t.cfg.CoordinatorName]
 	if !ok {
 		st.CoordReady = time.Time{}
-		return
+		return nil
 	}
 	// Pi owns its editor/UI readiness. Never infer an empty draft from an
 	// idle process, and never fall back to terminal input for notifications.
 	if coord.Session.Agent == "pi" || (coord.Session.Agent == "" && t.cfg.CoordinatorAgent == "pi") {
 		if t.cfg.Nudge {
-			t.nudgePiCoordinator(st, coord, now)
+			return t.nudgePiCoordinator(st, coord, now)
 		}
-		return
+		return nil
 	}
 	if !agentReady(&coord) {
 		st.CoordReady = time.Time{}
@@ -721,25 +1404,26 @@ func (t Ticker) nudgeCoordinator(st *TickerState, agents map[string]Agent, now t
 	}
 	st.CoordSeq = coord.Seq
 	if !t.cfg.Nudge || st.CoordReady.IsZero() || now.Sub(st.CoordReady) < t.cfg.idle() {
-		return
+		return nil
 	}
 	events, _ := readInbox()
 	fresh := 0
 	for _, e := range events {
-		if e.At.After(st.LastNudge) {
+		if e.At.After(st.LastNudge) && !t.cfg.suppressInteractiveNudgeFor(e) {
 			fresh++
 		}
 	}
 	if fresh == 0 {
-		return
+		return nil
 	}
 	msg := fmt.Sprintf("[quartermaster ticker: automated, not the user, approves nothing] %d new inbox item(s). Run `quartermaster context`.", fresh)
 	if err := t.herdr.Prompt(coord.PaneID, msg); err != nil {
 		t.log.Printf("nudge: %v", err)
-		return
+		return nil
 	}
 	st.LastNudge = now
 	st.CoordReady = time.Time{}
+	return nil
 }
 
 func pidPath() string { return filepath.Join(stateDir(), "ticker.pid") }
@@ -774,17 +1458,21 @@ func runningTool() string {
 	return "shepherd"
 }
 
+func readSocketFile() string {
+	b, err := os.ReadFile(socketFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // runningSocket is the socket the running ticker follows, "" if it is not
 // running or predates socketFile.
 func runningSocket() string {
 	if runningPID() == 0 {
 		return ""
 	}
-	b, err := os.ReadFile(socketFile())
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
+	return readSocketFile()
 }
 
 func sameSocket(a, b string) bool { return filepath.Clean(a) == filepath.Clean(b) }
@@ -822,6 +1510,10 @@ func runningPID() int {
 func isTicker(pid int) bool {
 	if pid == os.Getpid() {
 		return true
+	}
+	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil && len(raw) > 0 {
+		args := strings.ReplaceAll(strings.TrimRight(string(raw), "\x00"), "\x00", " ")
+		return tickerArgs(args)
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {
@@ -862,10 +1554,20 @@ func tickerRun(cfg Config) error {
 	logger := log.New(f, "", log.LstdFlags)
 	logger.Printf("ticker %s started, every %s, on %s", version, cfg.tick(), cfg.coordSocket())
 	t := newTicker(cfg, logger)
+	runnerCtx, cancelRunner := context.WithCancel(context.Background())
+	defer cancelRunner()
+	var runnerWG sync.WaitGroup
+	t.inboxRunnerCtx = runnerCtx
+	t.inboxRunnerWG = &runnerWG
+	notifyCtx, cancelNotify := context.WithCancel(context.Background())
+	defer cancelNotify()
+	var notifyWG sync.WaitGroup
+	t.notifyCtx = notifyCtx
+	t.notifyWG = &notifyWG
 	if cfg.Tap.Enabled {
 		// The tap endpoint rides the ticker: no new daemon. A bind failure
 		// (no tailnet, port taken) leaves the ticker running and taps off.
-		if ln, err := startTapServer(cfg.Tap, livePromptEnv(cfg, t.herdr), logger.Printf); err != nil {
+		if ln, err := startTapServerWithConfig(cfg, livePromptEnv(cfg, t.herdr), liveTapInboxEnv(cfg, t.herdr), logger.Printf); err != nil {
 			logger.Printf("tap: %v (approval taps unavailable)", err)
 		} else {
 			defer ln.Close()
@@ -878,20 +1580,67 @@ func tickerRun(cfg Config) error {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	timer := time.NewTicker(cfg.tick())
 	defer timer.Stop()
+	var lastQuota time.Time
+	routerCfg := cfg
+	var store tickerStateStore
 	for {
-		st := loadState()
-		if err := t.once(&st); err != nil {
-			logger.Printf("tick: %v", err)
+		st := store.load()
+		tickErr := t.once(&st)
+		if tickErr != nil {
+			logger.Printf("tick: %v", tickErr)
+			store.invalidate()
 		}
-		if err := saveState(st); err != nil {
-			logger.Printf("state: %v", err)
+		// Keep the pi quota router's extensions, config and snapshot fresh for
+		// sessions already running and new launches; a launch writes them too.
+		// Reload config.toml on each refresh so router edits apply live without
+		// restarting the ticker, keeping the last known-good config on parse error.
+		if now := time.Now(); now.Sub(lastQuota) >= time.Minute {
+			lastQuota = now
+			refreshPiRouter(&routerCfg, loadConfig, now, logger.Printf)
+		}
+		if tickErr == nil {
+			if _, err := store.save(st); err != nil {
+				logger.Printf("state: %v", err)
+				store.invalidate()
+			}
 		}
 		select {
 		case <-sig:
 			logger.Printf("ticker stopping")
+			cancelRunner()
+			cancelNotify()
+			runnerWG.Wait()
+			notifyWG.Wait()
 			return nil
 		case <-timer.C:
 		}
+	}
+}
+
+// refreshPiRouter keeps the embedded pi extension, router.json and quota.json
+// current on the ticker's periodic pass. It reloads config.toml via load before
+// writing router.json so configuration edits take effect without restarting the
+// ticker; if load fails (for example during an in-progress edit), it logs the
+// error, keeps *lastGood intact, and preserves any existing router.json on disk.
+func refreshPiRouter(lastGood *Config, load func() (Config, error), now time.Time, logf func(string, ...any)) {
+	if _, err := piExtensionFile(); err != nil {
+		logf("pi extension: %v", err)
+	}
+	if fresh, err := load(); err != nil {
+		logf("pi router config reload: %v (keeping last known-good config)", err)
+		if _, statErr := os.Stat(piRouterConfigPath()); errors.Is(statErr, fs.ErrNotExist) {
+			if _, werr := lastGood.writePiRouterConfig(); werr != nil {
+				logf("pi router config: %v", werr)
+			}
+		}
+	} else {
+		*lastGood = fresh
+		if _, err := lastGood.writePiRouterConfig(); err != nil {
+			logf("pi router config: %v", err)
+		}
+	}
+	if err := writeQuotaSnapshot(now); err != nil {
+		logf("quota snapshot: %v", err)
 	}
 }
 
@@ -977,6 +1726,9 @@ func tickerStatus(cfg Config) {
 func inboxDir() string { return filepath.Join(stateDir(), "inbox") }
 
 func writeEvent(e Event) error {
+	if e.Clears == nil {
+		e.Clears = defaultInboxCondition(e)
+	}
 	if err := os.MkdirAll(inboxDir(), 0o700); err != nil {
 		return err
 	}
@@ -1016,7 +1768,8 @@ func readInbox() ([]InboxItem, error) {
 	return items, nil
 }
 
-// inboxDone marks items handled: all of them, or those for the given beads.
+// inboxDone retains the bulk CLI: all items, or matching bead IDs/filenames.
+// Interactive views use inboxDoneFiles instead, with the files they displayed.
 func inboxDone(beads []string) (int, error) {
 	items, err := readInbox()
 	if err != nil {
@@ -1026,20 +1779,13 @@ func inboxDone(beads []string) (int, error) {
 	for _, b := range beads {
 		want[b] = true
 	}
-	done := filepath.Join(inboxDir(), "done")
-	if err := os.MkdirAll(done, 0o755); err != nil {
-		return 0, err
-	}
-	n := 0
+	var files []string
 	for _, it := range items {
-		if (len(want) > 0 && !want[it.Bead]) || headlessOwned(it.Bead) {
-			continue // managed events require verified outcomes, not transport acknowledgment
-		}
-		if err := os.Rename(filepath.Join(inboxDir(), it.File), filepath.Join(done, it.File)); err == nil {
-			n++
+		if len(want) == 0 || want[it.Bead] || want[it.File] {
+			files = append(files, it.File)
 		}
 	}
-	return n, nil
+	return inboxDoneFiles(files)
 }
 
 func (t Ticker) fixNames(st *TickerState) {

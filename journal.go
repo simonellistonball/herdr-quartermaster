@@ -30,11 +30,36 @@ const (
 	journalCheck   = "check"
 	// journalVerify is a verifier verdict on closing a bead (accept.go).
 	journalVerify = "verify"
-	// journalTap is a refused approval tap (tap.go): answered prompt taps
-	// are journalPrompt, like every prompt answer.
+	// journalTap is a refused approval tap or a tap-links mint event (tap.go,
+	// taplinks.go): answered prompt taps are journalPrompt, like every prompt answer.
 	journalTap = "tap"
 	// journalNeedsMe is an answered needs_me question tap (tapquestion.go).
 	journalNeedsMe = "needs_me"
+	// journalWatch is a declarative watch lifecycle event (watch.go).
+	journalWatch = "watch"
+	// journalCard is a structured question card or milestone (cards.go).
+	journalCard = "card"
+	// journalWorkflow is a durable rollout workflow transition (workflow.go).
+	journalWorkflow = "workflow"
+	// journalJob is a durable async coordinator job event (job.go).
+	journalJob = "job"
+	// journalStallRetry is a bounded ticker auto-retry or escalation after a
+	// transient ACP stall (stallretry.go).
+	journalStallRetry = "stall_retry"
+	// journalOrphanFinish is an orphan finisher sweep outcome (orphanfinish.go).
+	journalOrphanFinish = "orphan_finish"
+	// journalUnblocked is a blocker-cleared wakeup or inbox notice (unblocked.go).
+	journalUnblocked = "unblocked"
+	// journalCIRerun is a bounded ticker CI flake auto-rerun or escalation (cirerun.go).
+	journalCIRerun = "ci_rerun"
+	// journalReview is an implementer-reviewer ping-pong request, verdict, or escalation (reviewloop.go).
+	journalReview = "review"
+	// journalCouncil is a multi-model planning council lifecycle event (council.go).
+	journalCouncil = "council"
+	// journalSchedule is a standing scheduled mission evaluation event (schedule.go).
+	journalSchedule = "schedule"
+	// journalDistill is a closed-loop post-mortem distillation approval, apply, or dismissal event (distill.go).
+	journalDistill = "distill"
 )
 
 type journalRecord struct {
@@ -48,6 +73,9 @@ type journalRecord struct {
 	Amount string `json:"amount,omitempty"`
 	Pass   bool   `json:"pass,omitempty"`
 	Text   string `json:"text,omitempty"`
+	// VerifierContext binds a pi pass to its backend, model and acceptance
+	// prompt. Empty on legacy records and all non-verifier actions.
+	VerifierContext string `json:"verifier_context,omitempty"`
 }
 
 func journalPath() string { return filepath.Join(stateDir(), "journal.jsonl") }
@@ -95,7 +123,18 @@ func readJournal(since time.Time) ([]journalRecord, error) {
 }
 
 // autoTag is the head of an AUTO: note: "AUTO: [<actor> L<n> C<c>] ".
-var autoTag = regexp.MustCompile(`^AUTO:\s*\[(\w+)\s+L(\d)\s+C(\d)\]\s*`)
+// Actor names may include hyphens (e.g. "inbox-runner").
+var autoTag = regexp.MustCompile(`^AUTO:\s*\[([A-Za-z0-9_-]+)\s+L(\d)\s+C(\d)\]\s*`)
+
+// autoActor is the actor named in an AUTO: note's tag ("worker", "coordinator",
+// "inbox-runner"), or "" when the note carries no tag.
+func autoActor(note string) string {
+	m := autoTag.FindStringSubmatch(note)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
 
 // autoClass is an AUTO: note's class, -1 when it carries no tag (notes from
 // before the dial).
@@ -166,7 +205,7 @@ func topClass(steps []autoStep) int {
 	return top
 }
 
-// BudgetConfig is [autonomy.budget]: how many steps a bead may take without TJ
+// BudgetConfig is [autonomy.budget]: how many steps a bead may take without the operator
 // per rolling hour. 0 is no limit.
 type BudgetConfig struct {
 	Steps      int `toml:"steps"`      // AUTO steps of any class, per bead
@@ -179,7 +218,7 @@ const budgetWindow = time.Hour
 // budgetSpent is why a class step on bead id (action, if any) would go over
 // budget, "" if it wouldn't. recs is the journal over the last budgetWindow.
 // Dispatches are counted by their passed checks, since the coordinator checks
-// before every dispatch it makes without TJ.
+// before every dispatch it makes without the operator.
 func budgetSpent(b BudgetConfig, recs []journalRecord, id string, class int, action string) string {
 	var steps, applies, dispatches int
 	for _, r := range recs {
@@ -205,11 +244,14 @@ func budgetSpent(b BudgetConfig, recs []journalRecord, id string, class int, act
 }
 
 // The circuit breaker caps a bead at breakerCap when it loops: breakerRun
-// failed checks in a row within budgetWindow, or the same AUTO: step
-// breakerRun times running. It only lowers; `autonomy level` by TJ lifts it.
+// consecutive failed checks of the same (action, class) step (or
+// breakerTotalRun consecutive failed checks across any actions) within
+// budgetWindow, or the same non-inbox-runner AUTO: step breakerRun times
+// running. It only lowers; `autonomy level` by the operator lifts it.
 const (
-	breakerCap = 2
-	breakerRun = 3
+	breakerCap      = 2
+	breakerRun      = 3
+	breakerTotalRun = 6
 )
 
 type autonomyBreaker struct {
@@ -217,9 +259,17 @@ type autonomyBreaker struct {
 	Reason string    `json:"reason"`
 }
 
-// failedRun says whether bead id's last breakerRun checks in recs all failed.
+// failedRun says whether bead id's recent failed checks look like a loop:
+// breakerRun (3) consecutive failures of the same (action, class) step, or
+// breakerTotalRun (6) consecutive failed checks overall regardless of action.
+// Checking 2-3 distinct candidate actions while classifying a step does not
+// false-trip the breaker.
 func failedRun(recs []journalRecord, id string) bool {
-	n := 0
+	total := 0
+	same := 0
+	var lastAction string
+	lastClass := -1
+	sameBroken := false
 	for _, r := range slices.Backward(recs) {
 		if r.Kind != journalCheck || r.Bead != id {
 			continue
@@ -227,19 +277,38 @@ func failedRun(recs []journalRecord, id string) bool {
 		if r.Pass {
 			return false
 		}
-		if n++; n == breakerRun {
+		total++
+		if total == 1 {
+			lastAction, lastClass = r.Action, r.Class
+			same = 1
+		} else if !sameBroken && r.Action == lastAction && r.Class == lastClass {
+			same++
+		} else {
+			sameBroken = true
+		}
+		if same >= breakerRun || total >= breakerTotalRun {
 			return true
 		}
 	}
 	return false
 }
 
-// repeatedRun says whether the last breakerRun AUTO: notes did the same thing.
+// repeatedRun says whether the last breakerRun non-inbox-runner AUTO: notes
+// did the same thing. Headless inbox-runner triage notes are bounded separately
+// by [inbox_runner] max_attempts and must not trip a worker's circuit breaker
+// when distinct CI failures trigger routine triage on the same bead.
 func repeatedRun(notes []string) bool {
-	if len(notes) < breakerRun {
+	var filtered []string
+	for _, n := range notes {
+		if autoActor(n) == "inbox-runner" {
+			continue
+		}
+		filtered = append(filtered, n)
+	}
+	if len(filtered) < breakerRun {
 		return false
 	}
-	last := notes[len(notes)-breakerRun:]
+	last := filtered[len(filtered)-breakerRun:]
 	for _, n := range last[1:] {
 		if autoWhat(n) != autoWhat(last[0]) {
 			return false
@@ -273,7 +342,7 @@ func tripBreaker(id, reason string, now time.Time) error {
 }
 
 // journalAuto journals the AUTO: notes th's bead gained since prev, notifies
-// TJ of class 7 and up without blocking, and trips the breaker on a repeated
+// the operator of class 7 and up without blocking, and trips the breaker on a repeated
 // step. A bead seen for the first time only sets the count, so a restart or
 // a long-running bead doesn't land its old notes in the last hour.
 func (t Ticker) journalAuto(th Thread, prev Snapshot, seen bool, snap *Snapshot, now time.Time) {

@@ -268,7 +268,7 @@ func TestHCIntegration(t *testing.T) {
 	if wts, err := h.Worktrees(cfg.Repo); err != nil || len(wts) != 2 || !strings.HasPrefix(wts[1].Branch, "qm/b-1") {
 		t.Fatalf("worktrees after park %+v %v", wts, err)
 	}
-	out, err := resume(cfg, h, []string{"b-1"}, "", "SEB")
+	out, err := resume(cfg, h, []string{"b-1"}, "", "human")
 	if err != nil || len(out) != 1 || !strings.HasPrefix(out[0], "resumed claude on b-1") {
 		t.Fatalf("resume %q %v", out, err)
 	}

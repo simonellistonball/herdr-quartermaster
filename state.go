@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -42,14 +43,20 @@ func (g Group) String() string { return groupNames[g] }
 
 // Thread is one bead with whatever is working on it and delivering it.
 type Thread struct {
-	Bead       Bead
-	Agent      *Agent
-	PR         *PR
-	Checks     Checks
-	Reviews    int // human reviews by someone other than the user
-	BotReviews []string
-	Runs       []Run
-	Linear     string
+	// state is derived once after gathering, then shared by all view adapters.
+	state        *ThreadState
+	Blockers     []string
+	OpenChildren int
+	Bead         Bead
+	Agent        *Agent
+	// AgentUnknown means a partial discovery could not observe this worker.
+	AgentUnknown bool
+	PR           *PR
+	Checks       Checks
+	Reviews      int // human reviews by someone other than the user
+	BotReviews   []string
+	Runs         []Run
+	Linear       string
 	// Merged is every merged PR of the bead's, the pick or not, so a merge
 	// behind another open PR is still announced.
 	Merged []PR
@@ -78,39 +85,16 @@ func agentReady(a *Agent) bool {
 // answered it in its pane, or it is still in the turn that asked. Either way
 // nobody is waiting on the user yet.
 func answered(t Thread) bool {
-	return t.Bead.Status == StatusNeedsMe && t.Agent != nil && t.Agent.Status == "working"
+	return t.Bead.Status == StatusNeedsMe && t.Agent != nil && t.Agent.Status == "working" && !t.Unprompted
 }
 
-// classify decides a thread's group. Precedence matters: a human owed an
-// answer outranks everything, and a merged PR outranks review because the
-// only thing left is closing up.
-func classify(t Thread) Group {
-	switch {
-	case t.Bead.Status == StatusNeedsMe && !answered(t), t.Agent != nil && t.Agent.Status == "blocked":
-		return GroupNeedsYou
-	case t.PR != nil && t.PR.State == "MERGED" && t.Bead.HasLabel(LabelRollingOut):
-		return GroupRollingOut
-	case t.PR != nil && t.PR.State == "MERGED":
-		return GroupMerged
-	case readyToMerge(t.PR, t.Checks):
-		return GroupReady
-	case t.PR != nil && t.PR.State == "OPEN" && len(t.Checks.Failing) > 0:
-		return GroupFailing
-	case t.Agent != nil && t.Agent.Status == "working":
-		return GroupWorking
-	case t.PR != nil && t.PR.State == "OPEN" && agentReady(t.Agent):
-		return GroupReview
-	case t.Bead.Status == StatusBlocked:
-		return GroupBlocked
-	case agentReady(t.Agent), t.Agent != nil:
-		return GroupIdle
-	default:
-		return GroupNoAgent
-	}
-}
+// classify is the sidebar/board adapter, not another precedence table.
+func classify(t Thread) Group { return t.derived().group() }
 
 // pendingCommand is the command a worker asked the user to run, from its
-// latest "RUN:" note, until a later "RAN:" or "DONE:" note answers it.
+// latest "RUN:" note, until a later answer boundary or non-housekeeping note
+// moves the thread on. Trailing housekeeping notes (such as AUTO: handoff or
+// likely_stale rejected) and CLASS: lines do not hide a live RUN: command.
 func pendingCommand(notes string) string {
 	var lines []string
 	for _, l := range strings.Split(notes, "\n") {
@@ -118,12 +102,18 @@ func pendingCommand(notes string) string {
 			lines = append(lines, l)
 		}
 	}
-	// A RUN: is only live while it is one of the last two notes (the command
-	// and its one line of why). Anything later means the thread moved on, so
-	// an answered command is never offered again even without a RAN: line.
+	end := len(lines)
+	for end > 0 && (isNonAnswerHousekeepingNote(lines[end-1]) || isClassLine(lines[end-1])) {
+		end--
+	}
+	lines = lines[:end]
+	// A RUN: is only live while it is one of the last two substantive notes
+	// (the command and its one line of why). Anything later means the thread
+	// moved on, so an answered command is never offered again even without a
+	// RAN: line.
 	for i := len(lines) - 1; i >= 0 && i >= len(lines)-2; i-- {
 		l := lines[i]
-		if strings.HasPrefix(l, "RAN:") || strings.HasPrefix(l, "DONE:") {
+		if isAnswerBoundaryLine(l) {
 			return ""
 		}
 		if cmd, ok := strings.CutPrefix(l, "RUN:"); ok {
@@ -135,20 +125,16 @@ func pendingCommand(notes string) string {
 
 // runCommand is the pending command of a needs_me thread, the only state in
 // which one is still waiting on the user.
-func runCommand(t Thread) string {
-	if t.Bead.Status != StatusNeedsMe || answered(t) {
-		return ""
-	}
-	return pendingCommand(t.Bead.Notes)
-}
+func runCommand(t Thread) string { return t.derived().Command }
 
 func stateLine(t Thread) string {
-	g := classify(t)
-	s := g.String()
-	if answered(t) {
+	state := t.derived()
+	g := state.group()
+	s := sectionName(g)
+	if state.ActiveTurn {
 		s += " · needs_me"
 	}
-	if runCommand(t) != "" {
+	if state.Command != "" {
 		s += " · run command"
 	}
 	if t.PR != nil {
@@ -164,6 +150,9 @@ func stateLine(t Thread) string {
 			s += " approved"
 		case t.PR.State == "OPEN" && t.Checks.Pending > 0:
 			s += " checks running"
+		}
+		if t.PR.State == "OPEN" && len(t.Checks.IgnoredFailing) > 0 {
+			s += " · advisory failing (" + strings.Join(t.Checks.IgnoredFailing, ", ") + ")"
 		}
 	}
 	for _, r := range t.Runs {
@@ -188,6 +177,7 @@ type Snapshot struct {
 	ReadySince  time.Time `json:"ready_since"`
 	PRNumber    int       `json:"pr_number"`
 	PRState     string    `json:"pr_state"`
+	InboxPRKey  string    `json:"inbox_pr_key,omitempty"`
 	Failing     []string  `json:"failing"`
 	Reviews     int       `json:"reviews"`
 	BotReviews  int       `json:"bot_reviews"`
@@ -197,9 +187,31 @@ type Snapshot struct {
 	Pending      []string          `json:"pending_prompts"`
 	// NeedsMe is the bead's needs_me status at this snapshot.
 	NeedsMe bool `json:"needs_me"`
+	// Unprompted retains background-wake evidence for read-only views.
+	Unprompted bool `json:"unprompted,omitempty"`
 	// ReadyKey is the PR and head commit last seen ready to merge (readyKey),
 	// so ready_to_merge fires once per push and again for a replacement PR.
 	ReadyKey string `json:"ready_key,omitempty"`
+	// GreenKey is the PR and head commit last seen green and awaiting review
+	// (greenKey), so the green-PR desktop milestone fires once per head.
+	// GreenTracked marks a snapshot that kept it; pre-upgrade snapshots
+	// baseline without announcing already-green PRs.
+	GreenKey     string `json:"green_key,omitempty"`
+	GreenTracked bool   `json:"green_tracked,omitempty"`
+	// ReviewReadyKey is the PR and head commit last seen ready for review
+	// (reviewReadyKey), so ready_for_review fires once per (bead, PR, head).
+	// ReviewReadyTracked marks a snapshot that kept it; pre-upgrade snapshots
+	// baseline without announcing already-ready PRs. ReviewReadyAt records
+	// when ReviewReadyKey entered ready-for-review, ReviewReadyReviews is the
+	// human review count at that time, ReviewReadyReviewed latches once a
+	// newer human review arrives on that head, and ReviewBumpKey records the
+	// head that already received its single bounded review_bump reminder.
+	ReviewReadyKey      string    `json:"review_ready_key,omitempty"`
+	ReviewReadyTracked  bool      `json:"review_ready_tracked,omitempty"`
+	ReviewReadyAt       time.Time `json:"review_ready_at,omitempty"`
+	ReviewReadyReviews  int       `json:"review_ready_reviews,omitempty"`
+	ReviewReadyReviewed bool      `json:"review_ready_reviewed,omitempty"`
+	ReviewBumpKey       string    `json:"review_bump_key,omitempty"`
 	// Merged holds the URL of every PR of the bead's already announced as
 	// merged, so a bead with several PRs hears of each merge once.
 	// MergedTracked marks a snapshot that kept it; older ones knew only their
@@ -209,6 +221,8 @@ type Snapshot struct {
 	// AutoMerge is the URL of the open PR last seen with auto-merge on, so the
 	// worker hears once when GitHub turns it off.
 	AutoMerge string `json:"auto_merge,omitempty"`
+	// UnsafeAutoKey deduplicates warnings for native auto on an ineligible head.
+	UnsafeAutoKey string `json:"unsafe_auto_key,omitempty"`
 	// PromptHash is the approval prompt last announced, so each prompt a
 	// blocked agent shows reaches the inbox once. For a blocked agent whose
 	// prompt cannot be parsed it holds promptUnparsedKey once that prompt
@@ -225,6 +239,21 @@ type Snapshot struct {
 	PromptLastSeen time.Time `json:"prompt_last_seen,omitempty"`
 	// TurnID is the id of the last turn end in a pi worker's session.
 	TurnID string `json:"turn_id,omitempty"`
+	// StallRetries is how many consecutive transient ACP stall auto-retries
+	// the ticker sent in the current stall episode; resets after a healthy turn.
+	StallRetries int `json:"stall_retries,omitempty"`
+	// StallTurnID is the failed turn id tracked for ACP stall auto-retry.
+	StallTurnID string `json:"stall_turn_id,omitempty"`
+	// StallNextAt is when a pending ACP stall retry becomes eligible after backoff.
+	StallNextAt time.Time `json:"stall_next_at,omitempty"`
+	// StallError is the stall error message for StallTurnID.
+	StallError string `json:"stall_error,omitempty"`
+	// StallEscalated marks that the current stall episode has already surfaced
+	// to the inbox so subsequent ticks do not duplicate it.
+	StallEscalated bool `json:"stall_escalated,omitempty"`
+	// CIRerun persists bounded CI flake auto-rerun state for the current
+	// (pr, head_sha) across ticks and ticker restarts.
+	CIRerun *CIRerunSnapshot `json:"ci_rerun,omitempty"`
 	// Relaunch marks a worker asked to exit so it can be resumed in the
 	// launch mode its level calls for.
 	Relaunch bool `json:"relaunch,omitempty"`
@@ -239,28 +268,43 @@ type Snapshot struct {
 type EventKind string
 
 const (
-	EventNeedsYou     EventKind = "needs_you"
-	EventFailing      EventKind = "checks_failing"
-	EventReview       EventKind = "new_review"
-	EventMerged       EventKind = "merged"
-	EventReady        EventKind = "ready_to_merge"
-	EventFinished     EventKind = "finished"
-	EventAgentGone    EventKind = "agent_gone"
-	EventResumed      EventKind = "resumed"
-	EventRunSucceeded EventKind = "run_succeeded"
-	EventRunFailed    EventKind = "run_failed"
-	EventLikelyStale  EventKind = "likely_stale"
-	EventAutoClosed   EventKind = "auto_closed"
-	EventAutoMergeOff EventKind = "auto_merge_off"
-	EventLeaseExpired EventKind = "lease_expired"
-	EventBreaker      EventKind = "breaker_tripped"
+	EventNeedsYou        EventKind = "needs_you"
+	EventFailing         EventKind = "checks_failing"
+	EventReview          EventKind = "new_review"
+	EventMerged          EventKind = "merged"
+	EventReady           EventKind = "ready_to_merge"
+	EventReadyForReview  EventKind = "ready_for_review"
+	EventReviewBump      EventKind = "review_bump"
+	EventFinished        EventKind = "finished"
+	EventAgentGone       EventKind = "agent_gone"
+	EventResumed         EventKind = "resumed"
+	EventRunSucceeded    EventKind = "run_succeeded"
+	EventRunFailed       EventKind = "run_failed"
+	EventLikelyStale     EventKind = "likely_stale"
+	EventAutoClosed      EventKind = "auto_closed"
+	EventOrphanFinish    EventKind = "orphan_finish"
+	EventAutoMergeOff    EventKind = "auto_merge_off"
+	EventUnsafeAutoMerge EventKind = "unsafe_auto_merge"
+	EventLeaseExpired    EventKind = "lease_expired"
+	EventBreaker         EventKind = "breaker_tripped"
+	EventWatchTriggered  EventKind = "watch_triggered"
+	EventWatchExpired    EventKind = "watch_expired"
+	EventUnblocked       EventKind = "unblocked"
+	EventReviewNeeded    EventKind = "review_needed"
+	EventReviewFeedback  EventKind = "review_feedback"
+	EventReviewPassed    EventKind = "review_passed"
+	EventCouncilDone     EventKind = "council_done"
+	EventCouncilFailed   EventKind = "council_failed"
+	EventScheduleCreated EventKind = "schedule_created"
+	EventScheduleDue     EventKind = "schedule_due"
 )
 
 type Event struct {
-	Bead    string    `json:"bead"`
-	Kind    EventKind `json:"kind"`
-	Summary string    `json:"summary"`
-	At      time.Time `json:"at"`
+	Bead    string          `json:"bead"`
+	Kind    EventKind       `json:"kind"`
+	Summary string          `json:"summary"`
+	At      time.Time       `json:"at"`
+	Clears  *InboxCondition `json:"clears,omitempty"`
 }
 
 // Outcome is what one thread's transition asks the ticker to do.
@@ -280,14 +324,143 @@ func wokeAfterNeedsMe(t Thread, prev Snapshot) bool {
 	return answered(t) && prev.NeedsMe && (agentReady(&Agent{Status: prev.AgentStatus}) || prev.AgentStatus == "blocked")
 }
 
-// asked fingerprints a needs_me bead's question: its notes, where the worker
-// writes it. A thread that comes back to rest with the same notes asks nothing
-// new.
+// asked fingerprints a needs_me bead's active question rather than the full
+// notes log, so unrelated or AUTO notes appended while waiting neither archive
+// the inbox item nor trigger duplicate needs_you notifications.
 func asked(b Bead) string {
 	if b.Status != StatusNeedsMe {
 		return ""
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(b.Notes)))[:16]
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(activeQuestionText(b.Notes))))[:16]
+}
+
+var housekeepingNoteRe = regexp.MustCompile(`(?i)\blikely[_ -]stale\b|^keep open\b|^(?:\d{4}-\d{2}-\d{2}(?:[T ]\S+)?\s+)?coordinator(?:\s*\([^)]*\))?:\s*(?:agent session closed|handoff|likely[_ -]stale|parked|snoozed|inbox triage)\b`)
+
+func isHousekeepingNote(line string) bool {
+	for _, prefix := range []string{
+		"AUTO:", "auto:", "VERIFY:", "PR:", "Linear:", "MILESTONE:",
+		"WATCH TRIGGERED", "WATCH EXPIRED",
+		"SNOOZE:", "SNOOZED:",
+		"REVIEW REQUEST:", "REVIEW VERDICT:", "REVIEW FEEDBACK:", "REVIEW ESCALATED:",
+		"CHAINED ROLLOUT:",
+		"autonomy level ",
+		"quartermaster relaunched the worker ",
+		"quartermaster could not relaunch the worker ",
+		"pi-rpc fork prepared,",
+		"released by quartermaster ",
+	} {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return housekeepingNoteRe.MatchString(line)
+}
+
+func isBookkeepingNote(line string) bool {
+	return isAnswerBoundaryLine(line) || isNonAnswerHousekeepingNote(line)
+}
+
+// structuredQuestionBlock returns the canonical QUESTION/OPTIONS/CLASS block
+// containing line idx if idx is the OPTIONS: header or one of its options.
+func structuredQuestionBlock(lines []string, idx int) (string, bool) {
+	at := idx
+	if lines[at] != "OPTIONS:" {
+		if !questionOptionRe.MatchString(lines[at]) {
+			return "", false
+		}
+		for at > 0 && questionOptionRe.MatchString(lines[at-1]) {
+			at--
+		}
+		if at == 0 || lines[at-1] != "OPTIONS:" {
+			return "", false
+		}
+		at--
+	}
+	start := -1
+	for j := at - 1; j >= 0; j-- {
+		if isBookkeepingNote(lines[j]) {
+			break
+		}
+		if strings.HasPrefix(lines[j], "QUESTION:") {
+			start = j
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	if start > 0 && strings.HasPrefix(lines[start-1], "CRITICAL:") {
+		start--
+	}
+	end := at + 1
+	for end < len(lines) && questionOptionRe.MatchString(lines[end]) {
+		end++
+	}
+	if end < len(lines) {
+		if _, _, ok := parseClassLine(lines[end]); ok {
+			end++
+		}
+	}
+	return strings.Join(lines[start:end], "\n"), true
+}
+
+// activeQuestionText extracts the question a needs_me bead is currently asking.
+// Only notes after the last answer boundary count; trailing housekeeping notes
+// (AUTO: handoff, likely_stale rejected, etc.) leave the active question intact,
+// and explicit CRITICAL:/QUESTION:/RUN:/OPTIONS: directives take precedence
+// over non-directive notes.
+func activeQuestionText(notes string) string {
+	after := linesAfterAnswer(noteLines(notes))
+	if len(after) == 0 {
+		return ""
+	}
+	var latestAsks, latestNonBookkeeping string
+	for i := len(after) - 1; i >= 0; i-- {
+		l := after[i]
+		if isBookkeepingNote(l) || isClassLine(l) {
+			continue
+		}
+		if latestNonBookkeeping == "" {
+			latestNonBookkeeping = l
+		}
+		if block, ok := structuredQuestionBlock(after, i); ok {
+			return block
+		}
+		if l == "OPTIONS:" && i > 0 && !isBookkeepingNote(after[i-1]) && !isClassLine(after[i-1]) {
+			start := i - 1
+			if start > 0 && strings.HasPrefix(after[start-1], "CRITICAL:") {
+				start--
+			}
+			end := i + 1
+			for end < len(after) && questionOptionRe.MatchString(after[end]) {
+				end++
+			}
+			return strings.Join(after[start:end], "\n")
+		}
+		if isExplicitQuestionDirective(l) {
+			if strings.HasPrefix(l, "CRITICAL:") {
+				if strings.HasPrefix(latestAsks, l+"\n") {
+					return latestAsks
+				}
+				return l
+			}
+			if i > 0 && strings.HasPrefix(after[i-1], "CRITICAL:") {
+				return after[i-1] + "\n" + l
+			}
+			return l
+		}
+		if latestAsks == "" && asks(l) {
+			if i > 0 && strings.HasPrefix(after[i-1], "CRITICAL:") {
+				latestAsks = after[i-1] + "\n" + l
+			} else {
+				latestAsks = l
+			}
+		}
+	}
+	if latestAsks != "" {
+		return latestAsks
+	}
+	return latestNonBookkeeping
 }
 
 // resumeNote is the note left on a bead the ticker resumed; the question
@@ -385,12 +558,49 @@ func trackPrompt(t Thread, prev Snapshot, now time.Time, debounce, flap time.Dur
 	return tr
 }
 
+type transitionOpts struct {
+	debounce   time.Duration
+	flap       time.Duration
+	reviewBump time.Duration
+}
+
 func snapshot(t Thread, prev Snapshot, now time.Time) Snapshot {
-	return snapshotDebounced(t, prev, now, 0, 0, false)
+	return snapshotWith(t, prev, now, transitionOpts{}, false)
 }
 
 func snapshotDebounced(t Thread, prev Snapshot, now time.Time, debounce, flap time.Duration, first bool) Snapshot {
-	s := Snapshot{Group: classify(t), Reviews: t.Reviews, BotReviews: len(t.BotReviews), ReviewsSplit: true, Runs: runStates(t.Runs), Failing: t.Checks.Failing, Pending: freshPending(t, prev.Pending), NeedsMe: t.Bead.Status == StatusNeedsMe, ReadyKey: prev.ReadyKey, Relaunch: prev.Relaunch}
+	return snapshotWith(t, prev, now, transitionOpts{debounce: debounce, flap: flap}, first)
+}
+
+func snapshotWith(t Thread, prev Snapshot, now time.Time, opts transitionOpts, first bool) Snapshot {
+	debounce, flap := opts.debounce, opts.flap
+	s := Snapshot{
+		Unprompted:          t.Unprompted,
+		Group:               classify(t),
+		Reviews:             t.Reviews,
+		BotReviews:          len(t.BotReviews),
+		ReviewsSplit:        true,
+		Runs:                runStates(t.Runs),
+		Failing:             t.Checks.Failing,
+		Pending:             freshPending(t, prev.Pending),
+		NeedsMe:             t.Bead.Status == StatusNeedsMe,
+		ReadyKey:            prev.ReadyKey,
+		GreenKey:            prev.GreenKey,
+		GreenTracked:        true,
+		ReviewReadyKey:      prev.ReviewReadyKey,
+		ReviewReadyTracked:  true,
+		ReviewReadyAt:       prev.ReviewReadyAt,
+		ReviewReadyReviews:  prev.ReviewReadyReviews,
+		ReviewReadyReviewed: reviewReadyReviewed(t, prev),
+		ReviewBumpKey:       prev.ReviewBumpKey,
+		Relaunch:            prev.Relaunch,
+		StallRetries:        prev.StallRetries,
+		StallTurnID:         prev.StallTurnID,
+		StallNextAt:         prev.StallNextAt,
+		StallError:          prev.StallError,
+		StallEscalated:      prev.StallEscalated,
+		CIRerun:             cloneCIRerunSnapshot(prev.CIRerun),
+	}
 	if t.Agent != nil {
 		s.AgentStatus, s.AgentSeq = t.Agent.Status, t.Agent.Seq
 		switch {
@@ -427,29 +637,70 @@ func snapshotDebounced(t Thread, prev Snapshot, now time.Time, debounce, flap ti
 		s.TurnID = prev.TurnID
 	}
 	// The question counts as asked once the thread has sat in needs you, and
-	// stays asked while the bead is needs_me, through any wake.
+	// stays asked while the bead is needs_me, through any wake or prompt.
 	switch {
-	case s.Group == GroupNeedsYou:
+	case s.Group == GroupNeedsYou && !t.Unprompted && t.Prompt == nil && (t.Agent == nil || t.Agent.Status != "blocked"):
 		s.Asked = asked(t.Bead)
 	case s.NeedsMe:
 		s.Asked = prev.Asked
 	}
+	s.UnsafeAutoKey = unsafeAutoKey(t)
 	s.Merged, s.MergedTracked = slices.Clone(prev.Merged), true
 	for _, pr := range mergedPRs(t) {
 		if !slices.Contains(s.Merged, pr.URL) {
 			s.Merged = append(s.Merged, pr.URL)
 		}
 	}
+	if t.Bead.Status == StatusNeedsMe {
+		// A human decision supersedes an earlier ready notice. After the
+		// answer the same head needs a fresh announcement.
+		s.ReadyKey = ""
+	}
 	if t.PR != nil {
 		s.PRNumber, s.PRState = t.PR.Number, t.PR.State
-		// A PR is ready to announce only once nobody is waiting on TJ: a
+		s.InboxPRKey = inboxPRKey(t)
+		// A PR is ready to announce only once nobody is waiting on the operator: a
 		// worker at needs_me leaves auto-merge off for the decision it asked for,
 		// and the announcement follows the answer.
 		if k := readyKey(t); k != "" && t.Bead.Status != StatusNeedsMe {
 			s.ReadyKey = k
 		}
+		if k := greenKey(t); k != "" && t.Bead.Status != StatusNeedsMe {
+			s.GreenKey = k
+		}
 		if t.PR.State == "OPEN" && t.PR.AutoMerge != nil {
 			s.AutoMerge = t.PR.URL
+		}
+	}
+	rkReview := ""
+	if t.Bead.Status != StatusNeedsMe {
+		rkReview = reviewReadyKey(t)
+	}
+	switch {
+	case rkReview != "" && rkReview != prev.ReviewReadyKey:
+		// Newly ready for review (or baselined on first sight / pre-upgrade).
+		s.ReviewReadyKey = rkReview
+		s.ReviewReadyAt = now
+		s.ReviewReadyReviews = t.Reviews
+		s.ReviewReadyReviewed = false
+		s.ReviewBumpKey = ""
+	case rkReview != "" && rkReview == prev.ReviewReadyKey:
+		// Still ready for review on the exact same PR and head.
+		if s.ReviewReadyAt.IsZero() {
+			s.ReviewReadyAt = now
+		}
+		if !first && reviewBumpDue(t, prev, rkReview, now, opts.reviewBump) {
+			s.ReviewBumpKey = rkReview
+		}
+	default:
+		// Not currently ready for review. Keep ReviewReadyKey and ReviewBumpKey
+		// so transient blips or later recovery on the same head never duplicate
+		// ready_for_review or review_bump. Keep ReviewReadyAt across transient
+		// observation gaps on the same head, and clear it on confirmed
+		// ineligibility or a head change.
+		sameHead := t.PR == nil || (t.PR.HeadSHA != "" && fmt.Sprintf("%d@%s", t.PR.Number, t.PR.HeadSHA) == prev.ReviewReadyKey)
+		if !sameHead || !reviewReadyTransient(t) {
+			s.ReviewReadyAt = time.Time{}
 		}
 	}
 	return s
@@ -458,10 +709,15 @@ func snapshotDebounced(t Thread, prev Snapshot, now time.Time, debounce, flap ti
 // transition compares a thread against its last snapshot. first is true the
 // first time the ticker sees a bead, when nothing counts as a change.
 func transition(t Thread, prev Snapshot, first bool, now time.Time) Outcome {
-	return transitionDebounced(t, prev, first, now, 0, 0)
+	return transitionWith(t, prev, first, now, transitionOpts{})
 }
 
 func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, debounce, flap time.Duration) Outcome {
+	return transitionWith(t, prev, first, now, transitionOpts{debounce: debounce, flap: flap})
+}
+
+func transitionWith(t Thread, prev Snapshot, first bool, now time.Time, opts transitionOpts) Outcome {
+	debounce, flap := opts.debounce, opts.flap
 	var o Outcome
 	if first {
 		return o
@@ -469,7 +725,15 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 	id := t.Bead.ID
 	g := classify(t)
 	ev := func(k EventKind, format string, a ...any) {
-		o.Events = append(o.Events, Event{Bead: id, Kind: k, Summary: fmt.Sprintf(format, a...), At: now})
+		o.Events = append(o.Events, Event{Bead: id, Kind: k, Summary: fmt.Sprintf(format, a...), At: now, Clears: eventCondition(t, k)})
+	}
+	// Warn only when native auto-merge is newly armed on a base branch that
+	// requires no approving review (never on first sight or for PRs already
+	// armed before this check).
+	if k := unsafeAutoKey(t); k != "" && k != prev.UnsafeAutoKey && prev.AutoMerge != t.PR.URL {
+		o.Notify = true
+		ev(EventUnsafeAutoMerge, "PR #%d has unsafe native auto-merge enabled", t.PR.Number)
+		o.Prompts = append(o.Prompts, fmt.Sprintf(unsafeAutoPrompt+"%s: the base branch requires no approving review and the current head is not authorized and ready. Disable it with `gh pr merge %s --disable-auto`. This warning grants no merge permission.", k, t.PR.URL))
 	}
 	// Only a needs_me that was already settled, with the agent at rest, counts:
 	// the turn that asked the question is itself still working.
@@ -479,11 +743,17 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 	}
 	// A blocked agent can move from one prompt to the next between ticks.
 	newPrompt := t.Prompt != nil && t.Prompt.Hash != prev.PromptHash
+	promptResolved := prev.AgentStatus == "blocked" && (t.Agent == nil || t.Agent.Status != "blocked")
+	// A new question on a waiting bead (or an unannounced question revealed
+	// when a prompt clears) surfaces once the worker is not at a prompt or in
+	// an unprompted background wake. asked() ignores unrelated/AUTO notes.
+	newQuestion := t.Bead.Status == StatusNeedsMe && !t.Unprompted && (t.Agent == nil || t.Agent.Status != "blocked") &&
+		(promptResolved || (prev.Asked != "" && prev.Asked != asked(t.Bead)))
 	// A worker prompt under the debounce surfaces only when its window
 	// expires with it still showing; a prompt pending when its bead is set
 	// to needs_me is exempt and surfaces at once. Every other needs-you
 	// entry (a needs_me question above all) is undebounced.
-	surface := prev.Group != GroupNeedsYou || newPrompt || (t.Bead.Status == StatusNeedsMe && prev.PromptPending != "")
+	surface := prev.Group != GroupNeedsYou || newPrompt || newQuestion || (t.Bead.Status == StatusNeedsMe && prev.PromptPending != "")
 	if promptDebounced(t, debounce) {
 		surface = trackPrompt(t, prev, now, debounce, flap).due
 	}
@@ -509,11 +779,9 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 		}
 	}
 	if t.PR != nil && t.PR.State == "OPEN" {
-		if len(t.Checks.Failing) > 0 && !slices.Equal(t.Checks.Failing, prev.Failing) {
+		if len(t.Checks.Failing) > 0 && (!slices.Equal(t.Checks.Failing, prev.Failing) || (prev.InboxPRKey != "" && prev.InboxPRKey != inboxPRKey(t))) {
 			ev(EventFailing, "PR #%d checks failing: %s", t.PR.Number, strings.Join(t.Checks.Failing, ", "))
-			o.Prompts = append(o.Prompts, fmt.Sprintf(
-				"[quartermaster: automated, not the user] PR #%d has failing checks: %s. Investigate with `gh pr checks %d`, fix them on this branch, and push.",
-				t.PR.Number, strings.Join(t.Checks.Failing, ", "), t.PR.Number))
+			o.Prompts = append(o.Prompts, failingChecksPrompt(t.PR.Number, t.Checks.Failing))
 		}
 		review := func(what string) {
 			ev(EventReview, "PR #%d has %s", t.PR.Number, what)
@@ -544,13 +812,22 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 					t.PR.Number, t.PR.HeadSHA, approval(t.PR), t.PR.Number, t.PR.HeadSHA))
 			}
 		}
+		if k := reviewReadyKey(t); k != "" && prev.ReviewReadyTracked && t.Bead.Status != StatusNeedsMe {
+			switch {
+			case k != prev.ReviewReadyKey:
+				ev(EventReadyForReview, "%s", formatReadyForReviewSummary(*t.PR))
+			case reviewBumpDue(t, prev, k, now, opts.reviewBump):
+				ev(EventReviewBump, "%s", formatReviewBumpSummary(*t.PR, prev.ReviewReadyAt, now))
+			}
+		}
 		// GitHub turns auto-merge off when the base branch changes or someone
-		// without write access pushes. A draft or a PR waiting on a human
-		// decision is meant to have it off.
-		if prev.AutoMerge != "" && prev.AutoMerge == t.PR.URL && t.PR.AutoMerge == nil && !t.PR.IsDraft && t.Bead.Status != StatusNeedsMe {
+		// without write access pushes. A draft, a PR waiting on a human
+		// decision, or a PR on a branch requiring no approving review is meant
+		// to have it off.
+		if prev.AutoMerge != "" && prev.AutoMerge == t.PR.URL && t.PR.AutoMerge == nil && !t.PR.IsDraft && t.Bead.Status != StatusNeedsMe && requiresGitHubReview(t.PR) {
 			ev(EventAutoMergeOff, "PR #%d auto-merge was turned off", t.PR.Number)
 			o.Prompts = append(o.Prompts, fmt.Sprintf(
-				"[quartermaster: automated, not the user] PR #%d no longer has auto-merge on; GitHub turns it off when the base branch changes or someone without write access pushes. Unless you turned it off on purpose, turn it back on with `gh pr merge %s --auto --squash`.",
+				"[quartermaster: automated, not the user] PR #%d no longer has auto-merge on; GitHub turns it off when the base branch changes or someone without write access pushes. If you disabled it intentionally, leave it off; otherwise turn it back on with `gh pr merge %s --auto --squash` once your merge check passes.",
 				t.PR.Number, t.PR.URL))
 		}
 	}
@@ -569,6 +846,8 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 				what, id, LabelRollingOut))
 		case t.PR != nil && t.PR.State == "OPEN":
 			// Another of the bead's PRs is still open; closing waits for it.
+		case t.OpenChildren > 0:
+			// Open child beads remain; closing waits for them.
 		case t.Bead.Status != StatusClosed:
 			o.Prompts = append(o.Prompts, fmt.Sprintf(
 				"[quartermaster: automated, not the user] %s merged. Verify what needs verifying after merge, then close the bead with `quartermaster close %s --by worker --reason \"<what shipped and how it was verified>\"` and stop.",
@@ -589,15 +868,7 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 				r.Workflow, r.URL, r.Conclusion, r.ID, r.Repo))
 		}
 	}
-	// A whole turn can fit between two ticks; a moved state counter on a ready
-	// agent means it worked since the last look.
-	turned := prev.AgentStatus == "working" || (prev.AgentSeq != 0 && t.Agent != nil && t.Agent.Seq != prev.AgentSeq)
-	// A pi session's last turn end is a durable cursor: a new one is a new
-	// turn, whatever herdr's state counter did.
-	if t.Turn != nil && prev.TurnID != "" && t.Turn.ID != prev.TurnID {
-		turned = true
-	}
-	if t.Agent != nil && agentReady(t.Agent) && turned && g != GroupNeedsYou {
+	if turnFinishedOnTick(t, prev) {
 		if t.Turn.Failed() {
 			ev(EventFinished, "%s stopped on %s%s (%s)", id, t.Turn.StopReason, errSuffix(t.Turn.Error), stateLine(t))
 		} else {
@@ -614,6 +885,22 @@ func transitionDebounced(t Thread, prev Snapshot, first bool, now time.Time, deb
 		}
 	}
 	return o
+}
+
+// turnFinishedOnTick reports whether t's ready agent completed a turn since prev.
+func turnFinishedOnTick(t Thread, prev Snapshot) bool {
+	if t.Agent == nil || !agentReady(t.Agent) || classify(t) == GroupNeedsYou {
+		return false
+	}
+	// A whole turn can fit between two ticks; a moved state counter on a ready
+	// agent means it worked since the last look.
+	turned := prev.AgentStatus == "working" || (prev.AgentSeq != 0 && t.Agent.Seq != prev.AgentSeq)
+	// A pi session's last turn end is a durable cursor: a new one is a new
+	// turn, whatever herdr's state counter did.
+	if t.Turn != nil && prev.TurnID != "" && t.Turn.ID != prev.TurnID {
+		turned = true
+	}
+	return turned
 }
 
 // mergedPRs is every merged PR of t's: its merged list and its pick.
@@ -646,6 +933,16 @@ func newlyMerged(t Thread, prev Snapshot) []PR {
 
 const readyPrompt = "[" + toolName + ": automated, not the user] PR #"
 
+func failingChecksPrompt(prNumber int, failing []string) string {
+	return fmt.Sprintf(
+		"[%s: automated, not the user] PR #%d has failing checks: %s. Investigate with `gh pr checks %d`, fix them on this branch, and push.",
+		toolName, prNumber, strings.Join(failing, ", "), prNumber)
+}
+
+func isFailingChecksPrompt(p string) bool {
+	return strings.HasPrefix(p, "["+toolName+": automated, not the user] PR #") && strings.Contains(p, " has failing checks: ")
+}
+
 // cutReadyPrompt is the rest of a ready-to-merge prompt after its prefix. A
 // prompt queued under an old name, before the rename, counts too.
 func cutReadyPrompt(p string) (string, bool) {
@@ -666,6 +963,121 @@ func readyKey(t Thread) string {
 	return fmt.Sprintf("%d@%s", t.PR.Number, t.PR.HeadSHA)
 }
 
+// greenKey names the PR and head commit of an open non-draft PR whose checks
+// are all green and that is awaiting review (no failing or pending checks, no
+// requested changes, no merge conflicts, and no known open review threads).
+func greenKey(t Thread) string {
+	if t.PR == nil || t.PR.State != "OPEN" || t.PR.IsDraft {
+		return ""
+	}
+	if t.Checks.Passing == 0 || t.Checks.Pending > 0 || len(t.Checks.Failing) > 0 {
+		return ""
+	}
+	if t.PR.ReviewDecision == "CHANGES_REQUESTED" {
+		return ""
+	}
+	if t.PR.MergeState == "DIRTY" {
+		return ""
+	}
+	if t.PR.Gate != nil && t.PR.Gate.OpenThreads > 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d@%s", t.PR.Number, t.PR.HeadSHA)
+}
+
+// reviewReadyKey names the PR and head commit of an open, non-draft, green,
+// mergeable, REVIEW_REQUIRED PR with fresh gate evidence confirming zero
+// unresolved review threads, or "" otherwise.
+func reviewReadyKey(t Thread) string {
+	if !readyForReview(t.PR, t.Checks) {
+		return ""
+	}
+	return fmt.Sprintf("%d@%s", t.PR.Number, t.PR.HeadSHA)
+}
+
+// reviewReadyTransient reports whether a thread currently lacks fresh, settled
+// GitHub observations (API failure, missing/stale gate, or UNKNOWN merge state)
+// rather than being confirmed ineligible for review.
+func reviewReadyTransient(t Thread) bool {
+	if t.Bead.Status == StatusNeedsMe {
+		return false
+	}
+	if t.PR == nil {
+		return true
+	}
+	if t.PR.State != "OPEN" || t.PR.IsDraft || t.PR.HeadSHA == "" {
+		return false
+	}
+	if !t.PR.DetailsFresh {
+		return true
+	}
+	if t.PR.ReviewDecision != "REVIEW_REQUIRED" {
+		return false
+	}
+	if t.Checks.Pending > 0 || len(t.Checks.Failing) > 0 || t.Checks.Passing == 0 {
+		return false
+	}
+	if t.PR.Mergeable == "CONFLICTING" || t.PR.MergeState == "DIRTY" || t.PR.MergeState == "DRAFT" {
+		return false
+	}
+	if t.PR.Mergeable == "UNKNOWN" || t.PR.MergeState == "UNKNOWN" {
+		return true
+	}
+	if t.PR.Gate == nil || t.PR.Gate.Head != t.PR.HeadSHA {
+		return true
+	}
+	return false
+}
+
+func reviewReadyReviewed(t Thread, prev Snapshot) bool {
+	if prev.ReviewReadyReviewed {
+		return true
+	}
+	if t.PR == nil || prev.ReviewReadyKey == "" || !prev.ReviewsSplit {
+		return false
+	}
+	if fmt.Sprintf("%d@%s", t.PR.Number, t.PR.HeadSHA) != prev.ReviewReadyKey {
+		return false
+	}
+	return t.Reviews > prev.ReviewReadyReviews
+}
+
+func reviewBumpDue(t Thread, prev Snapshot, k string, now time.Time, after time.Duration) bool {
+	if after <= 0 || k == "" || !prev.ReviewReadyTracked || k != prev.ReviewReadyKey {
+		return false
+	}
+	if t.Bead.Status == StatusNeedsMe {
+		return false
+	}
+	if prev.ReviewBumpKey == k || prev.ReviewReadyAt.IsZero() {
+		return false
+	}
+	if reviewReadyReviewed(t, prev) {
+		return false
+	}
+	return now.Sub(prev.ReviewReadyAt) >= after
+}
+
+func formatReadyForReviewSummary(pr PR) string {
+	s := fmt.Sprintf("PR #%d is ready for review at %s (checks green, mergeable, 0 open threads)", pr.Number, short(pr.HeadSHA))
+	if pr.URL != "" {
+		s += ": " + pr.URL
+	}
+	return s
+}
+
+func formatReviewBumpSummary(pr PR, since, now time.Time) string {
+	waited := age(since, now)
+	if waited == "" {
+		waited = "review_bump_hours"
+	}
+	s := fmt.Sprintf("PR #%d is still awaiting review at %s after %s with no new review", pr.Number, short(pr.HeadSHA), waited)
+	if pr.URL != "" {
+		s += ": " + pr.URL
+	}
+	return s
+}
+
 // freshPending drops a queued ready-to-merge prompt once its PR and head are
 // no longer the ones ready to merge: a push or a new review since it was
 // queued must not reach the worker as a go-ahead.
@@ -678,16 +1090,42 @@ func freshPending(t Thread, pending []string) []string {
 				continue
 			}
 		}
+		if rest, ok := strings.CutPrefix(p, unsafeAutoPrompt); ok {
+			if k := unsafeAutoKey(t); k == "" || !strings.HasPrefix(rest, k+":") {
+				continue
+			}
+		}
 		keep = append(keep, p)
 	}
 	return keep
+}
+
+const unsafeAutoPrompt = "[" + toolName + ": automated, not the user] Native auto-merge on PR #"
+
+// unsafeAutoKey names an open PR with native auto-merge armed on a base branch
+// that requires no approving review (unless the current head is already
+// authorized and ready to merge).
+func unsafeAutoKey(t Thread) string {
+	if t.PR == nil || t.PR.State != "OPEN" || t.PR.AutoMerge == nil {
+		return ""
+	}
+	if requiresGitHubReview(t.PR) {
+		return ""
+	}
+	if t.Bead.Status == StatusInProgress && readyToMerge(t.PR, t.Checks) {
+		return ""
+	}
+	return fmt.Sprintf("%d@%s", t.PR.Number, t.PR.HeadSHA)
 }
 
 func approval(pr *PR) string {
 	if pr.ReviewDecision == "APPROVED" {
 		return "approved"
 	}
-	return "no review required"
+	if pr.Gate != nil && freshApproval(pr.Gate.Reviews, pr.Gate) {
+		return "current-head approved"
+	}
+	return "approval required by policy"
 }
 
 // deliverable reports whether the ticker may type into an agent now: it has

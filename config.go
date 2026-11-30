@@ -5,21 +5,31 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net/http"
+	"net/url"
 	"os"
+	"os/user"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/BurntSushi/toml"
 )
 
 type Config struct {
-	Headless HeadlessConfig `toml:"headless"`
+	Headless     HeadlessConfig     `toml:"headless"`
+	RPCRetention RPCRetentionConfig `toml:"rpc_retention"`
 
-	Repo             string `toml:"repo"`
-	BeadsDir         string `toml:"beads_dir"`
+	Repo     string `toml:"repo"`
+	BeadsDir string `toml:"beads_dir"`
+	// Operator names the human operator in user-facing messages, audit notes,
+	// and --by authorization checks (defaults to "human"). "human", "operator",
+	// and legacy "TJ" are always accepted as operator aliases.
+	Operator         string `toml:"operator"`
 	BranchPrefix     string `toml:"branch_prefix"`
 	BaseBranch       string `toml:"base_branch"`
 	WorkerAgent      string `toml:"worker_agent"`
@@ -27,7 +37,15 @@ type Config struct {
 	CoordinatorAgent string `toml:"coordinator_agent"`
 	CoordinatorName  string `toml:"coordinator_name"`
 	TickSeconds      int    `toml:"tick_seconds"`
-	GHSeconds        int    `toml:"gh_seconds"`
+	// GHSeconds is how often the ticker polls GitHub PRs and Actions runs
+	// (default 60s; positive values clamp to >=30s; explicit 0 disables
+	// periodic gh polling).
+	GHSeconds    int `toml:"gh_seconds"`
+	ghSecondsSet bool
+	// Forge selects the git forge integration: "github" (or "", the default
+	// for backwards compatibility), "none" (disabled), or "auto" (enables
+	// GitHub per repository when its origin remote points at GitHub).
+	Forge string `toml:"forge"`
 	// A pane must have been idle this long before the ticker types into it:
 	// on Herdr 0.9.1 a prompt merges with whatever the user has half-typed.
 	IdleSeconds int  `toml:"idle_seconds"`
@@ -37,8 +55,22 @@ type Config struct {
 	// that clears sooner (a judge transient) never surfaces. 0 disables the
 	// debounce: prompts surface on the tick they are first seen.
 	PromptDebounceSeconds int `toml:"prompt_debounce_seconds"`
-	// Only keys with these team prefixes count as Linear issues; empty accepts
-	// any key outside a small denylist.
+	// ReviewBumpHours is how long an open, non-draft, green, mergeable
+	// REVIEW_REQUIRED PR with zero unresolved review threads may stay on the
+	// same head SHA without a new human review before the ticker emits one
+	// bounded review_bump inbox reminder. 0 disables review_bump reminders.
+	ReviewBumpHours int `toml:"review_bump_hours"`
+	// IgnoreChecks lists advisory or report-only CI check names or
+	// case-insensitive glob patterns (path.Match syntax) excluded from PR
+	// failure/pending readiness evaluation. Empty by default (fail closed:
+	// nothing is ignored unless explicitly configured).
+	IgnoreChecks []string `toml:"ignore_checks"`
+	// Tracker selects the external issue tracker integration: "none" (disabled),
+	// "linear", or "" (unset: enables Linear only when linear_prefixes or
+	// linear_workspace is configured, disabled otherwise).
+	Tracker string `toml:"tracker"`
+	// Only keys with these team prefixes count as Linear issues when Linear
+	// tracking is enabled; empty accepts any key outside a small denylist.
 	LinearPrefixes []string `toml:"linear_prefixes"`
 	// LinearWorkspace is the workspace in Linear's URLs (linear.app/<it>/...),
 	// for opening an issue from the board when its bead links none.
@@ -49,6 +81,10 @@ type Config struct {
 	VerifyMinutes int `toml:"verify_minutes"`
 	// StaleDays is how long a bead goes untouched before verify checks it.
 	StaleDays int `toml:"stale_days"`
+	// NeedsMeParkedDays is how long an agentless, non-critical needs_me bead
+	// may go untouched before views group it under Parked / Dormant instead of
+	// Active (default 7; 0 disables age-based parking).
+	NeedsMeParkedDays *int `toml:"needs_me_parked_days"`
 	// VerifyMax caps the GitHub calls a verify pass makes beyond its probes.
 	VerifyMax int `toml:"verify_max"`
 	// GHMinRemaining skips a verify pass while fewer GitHub GraphQL points
@@ -90,7 +126,16 @@ type Config struct {
 	// coordinator alike.
 	Agents map[string]AgentConfig `toml:"agents"`
 
-	// Autonomy is the dial: how far beads go without TJ; see
+	// Roles configures named worker roles ([roles.<name>]); built-in presets
+	// (implementer, reviewer, investigator, rollout) are always available and
+	// can be overridden here (roles.go, docs/roles.md).
+	Roles map[string]RoleConfig `toml:"roles"`
+
+	// Councils configures named multi-model planning council panels
+	// ([councils.<name>]); empty by default (council.go, docs/council.md).
+	Councils map[string]CouncilConfig `toml:"councils"`
+
+	// Autonomy is the dial: how far beads go without the operator; see
 	// docs/design/autonomy-dial.md. It also decides what auto_close and
 	// auto_resolve did: the ticker closes and resolves at level 3 and above.
 	Autonomy AutonomyConfig `toml:"autonomy"`
@@ -105,10 +150,818 @@ type Config struct {
 	// them; see accept.go.
 	Verifier VerifierConfig `toml:"verifier"`
 
-	// Tap serves signed one-time approval links on the tailnet, so TJ can
+	// Tap serves signed one-time approval links on the tailnet, so the operator can
 	// answer a worker's approval prompt from a phone; see tap.go and
 	// docs/approval-taps.md. Off unless [tap] enabled is set.
 	Tap TapConfig `toml:"tap"`
+
+	// Watches configures declarative per-bead watches (`quartermaster watch`);
+	// see watch.go and docs/watches.md. Command probes fail closed unless
+	// [watches] allow_cmd = true is set.
+	Watches WatchesConfig `toml:"watches"`
+
+	// Desktop configures event-driven desktop notifications (`notify-send`)
+	// delivered by the ticker; see desktop.go and docs/desktop-alerts.md.
+	Desktop DesktopConfig `toml:"desktop"`
+
+	// Notify configures opt-in generic outbound notification sinks
+	// ([[notify.webhooks]] and [[notify.commands]]) for ticker milestones,
+	// blockers, and headless inbox runner updates; see notify.go and
+	// docs/notifications.md. Empty/disabled by default.
+	Notify NotifyConfig `toml:"notify"`
+
+	// StallRetry configures bounded automatic recovery when a pi worker stops
+	// a turn on a transient ACP stall error (stallretry.go).
+	StallRetry StallRetryConfig `toml:"stall_retry"`
+
+	// OrphanFinish configures the bounded periodic finisher sweep for agentless
+	// merged and completed rolling-out beads (orphanfinish.go).
+	OrphanFinish OrphanFinishConfig `toml:"orphan_finish"`
+
+	// InboxRunner configures the opt-in headless inbox runner that drives
+	// autonomous coordinator turns for allowlisted inbox events while the
+	// interactive coordinator is idle or closed (inboxrunner.go, docs/inbox-runner.md).
+	InboxRunner InboxRunnerConfig `toml:"inbox_runner"`
+
+	// CIRerun configures bounded automatic reruns of failed GitHub Actions jobs
+	// when a tracked PR fails solely on transient infrastructure flakes
+	// (cirerun.go).
+	CIRerun CIRerunConfig `toml:"ci_rerun"`
+
+	// Review configures bounded implementer <-> reviewer ping-pong behavior,
+	// including automatic pre-PR / new-head triggering and path-based
+	// security-review role routing (reviewloop.go, docs/workflow-delivery-loop.md).
+	Review ReviewConfig `toml:"review"`
+
+	// Autoresearch configures constraint-gated pi-autoresearch campaigns
+	// (role:autoresearch, pinned extension path, iteration bounds, and
+	// bench-cpu lock defaults; autoresearch.go, docs/roles.md).
+	Autoresearch AutoresearchConfig `toml:"autoresearch"`
+
+	// Schedules configures standing recurring scheduled missions
+	// ([schedules.<name>]; schedule.go, docs/schedules.md).
+	Schedules map[string]ScheduleConfig `toml:"schedules"`
+
+	// Distill configures closed-loop post-mortem distillation
+	// (`quartermaster distill`, digest surfacing, and Tailnet Web Inbox review;
+	// distill.go, docs/distill.md).
+	Distill DistillConfig `toml:"distill"`
+}
+
+const (
+	defaultDistillWindowDays     = 7
+	defaultDistillMinOccurrences = 2
+	maxDistillWindowDays         = 365
+)
+
+// DistillConfig is [distill] in config.toml: controls closed-loop post-mortem
+// distillation (`quartermaster distill`), digest surfacing, and Tailnet Web
+// Inbox proposal review.
+type DistillConfig struct {
+	// Enabled controls whether distillation scans, digest surfacing, and
+	// /inbox proposal review are active (default true when unset).
+	Enabled *bool `toml:"enabled"`
+	// WindowDays is the default lookback window in days when --since is omitted
+	// (default 7; must be 1..365 when explicitly set).
+	WindowDays int `toml:"window_days"`
+	// MinOccurrences is the minimum repeated occurrence threshold for
+	// pattern-grouped operational friction signals (default 2; must be >= 1
+	// when explicitly set).
+	MinOccurrences int `toml:"min_occurrences"`
+}
+
+func (d DistillConfig) enabled() bool { return desktopBool(d.Enabled, true) }
+
+func (d DistillConfig) effectiveWindowDays() int {
+	if d.WindowDays > 0 {
+		return d.WindowDays
+	}
+	return defaultDistillWindowDays
+}
+
+func (d DistillConfig) effectiveMinOccurrences() int {
+	if d.MinOccurrences > 0 {
+		return d.MinOccurrences
+	}
+	return defaultDistillMinOccurrences
+}
+
+func (c Config) validateDistill(md *toml.MetaData) error {
+	d := c.Distill
+	winDefined := md != nil && md.IsDefined("distill", "window_days")
+	if d.WindowDays < 0 || (d.WindowDays == 0 && winDefined) || d.WindowDays > maxDistillWindowDays {
+		return fmt.Errorf("[distill] window_days %d must be between 1 and %d", d.WindowDays, maxDistillWindowDays)
+	}
+	minDefined := md != nil && md.IsDefined("distill", "min_occurrences")
+	if d.MinOccurrences < 0 || (d.MinOccurrences == 0 && minDefined) {
+		return fmt.Errorf("[distill] min_occurrences %d must be >= 1", d.MinOccurrences)
+	}
+	return nil
+}
+
+// ScheduleConfig is one [schedules.<name>] table in config.toml: a standing
+// recurring mission evaluated by the ticker and `quartermaster schedule`.
+type ScheduleConfig struct {
+	// Enabled pauses the schedule when explicitly false (defaults to true when
+	// the table is present).
+	Enabled *bool `toml:"enabled"`
+	// Cron is a standard 5-field cron expression (min hour dom mon dow)
+	// supporting *, */N, a-b, a-b/N, and comma lists. Mutually exclusive with Every.
+	Cron string `toml:"cron"`
+	// Every is a positive Go duration string >= 1m (e.g. "24h", "6h").
+	// Mutually exclusive with Cron.
+	Every string `toml:"every"`
+	// Timezone is an optional IANA timezone name (defaults to local TZ when empty).
+	Timezone string `toml:"timezone"`
+	// Repo is an optional repository key from [repos]; adds repo:<name> label.
+	Repo string `toml:"repo"`
+	// Title is the bead title created when this schedule fires (required).
+	Title string `toml:"title"`
+	// Description is optional inline bead description text.
+	Description string `toml:"description"`
+	// DescriptionFile is an optional ~-expanded file path whose contents are
+	// added to the bead description.
+	DescriptionFile string `toml:"description_file"`
+	// Role is an optional built-in or configured [roles.<name>] role; adds
+	// role:<name> label.
+	Role string `toml:"role"`
+	// Agent is an optional worker agent override (claude, codex, muse, pi, agy, auto).
+	Agent string `toml:"agent"`
+	// Priority is the bead priority 0-4 (defaults to 2).
+	Priority *int `toml:"priority"`
+	// Labels are optional extra bead labels; Quartermaster always adds
+	// schedule:<name>.
+	Labels []string `toml:"labels"`
+	// Autonomy is an optional per-bead autonomy:N cap (0..[autonomy] max,
+	// never permitting unattended L8/L9).
+	Autonomy *int `toml:"autonomy"`
+	// Lock is an optional shared resource lock name; adds lock:<name> label.
+	Lock string `toml:"lock"`
+	// AutoDispatch controls whether firing also dispatches the created bead.
+	// Default false creates an open bead and emits schedule_created; true
+	// dispatches only when Class 3 passes against the effective bead level,
+	// otherwise leaves the bead open and emits schedule_due.
+	AutoDispatch bool `toml:"auto_dispatch"`
+}
+
+func (s ScheduleConfig) enabled() bool { return desktopBool(s.Enabled, true) }
+
+func (s ScheduleConfig) effectivePriority() int {
+	if s.Priority == nil {
+		return 2
+	}
+	return *s.Priority
+}
+
+func (s ScheduleConfig) location() (*time.Location, error) {
+	if s.Timezone == "" {
+		return time.Local, nil
+	}
+	if strings.TrimSpace(s.Timezone) != s.Timezone {
+		return nil, fmt.Errorf("invalid timezone %q (must not have surrounding whitespace)", s.Timezone)
+	}
+	loc, err := time.LoadLocation(s.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", s.Timezone, err)
+	}
+	return loc, nil
+}
+
+// validateSchedules fails closed on invalid [schedules.<name>] tables at
+// config load.
+func (c Config) validateSchedules() error {
+	for _, name := range slices.Sorted(maps.Keys(c.Schedules)) {
+		if name == "" || strings.TrimSpace(name) != name || !roleNameRE.MatchString(name) {
+			return fmt.Errorf("[schedules.%s] invalid schedule name (must match ^[a-z0-9][a-z0-9_-]*$)", name)
+		}
+		sc := c.Schedules[name]
+		scope := fmt.Sprintf("[schedules.%s]", name)
+		hasCron := strings.TrimSpace(sc.Cron) != ""
+		hasEvery := strings.TrimSpace(sc.Every) != ""
+		if hasCron == hasEvery {
+			return fmt.Errorf("%s set exactly one of cron or every", scope)
+		}
+		if hasCron {
+			if _, err := parseCron(sc.Cron); err != nil {
+				return fmt.Errorf("%s cron: %w", scope, err)
+			}
+		}
+		if hasEvery {
+			if _, err := parseScheduleEvery(sc.Every); err != nil {
+				return fmt.Errorf("%s every: %w", scope, err)
+			}
+		}
+		if _, err := sc.location(); err != nil {
+			return fmt.Errorf("%s %w", scope, err)
+		}
+		if sc.Repo != "" {
+			if strings.TrimSpace(sc.Repo) != sc.Repo {
+				return fmt.Errorf("%s repo %q must not have surrounding whitespace", scope, sc.Repo)
+			}
+			if _, ok := c.Repos[sc.Repo]; !ok {
+				return fmt.Errorf("%s unknown repo %q (configure it under [repos])", scope, sc.Repo)
+			}
+		}
+		if strings.TrimSpace(sc.Title) == "" {
+			return fmt.Errorf("%s title is required", scope)
+		}
+		if strings.ContainsAny(sc.Title, "\r\n") {
+			return fmt.Errorf("%s title must be a single line", scope)
+		}
+		if sc.DescriptionFile != "" && strings.TrimSpace(sc.DescriptionFile) == "" {
+			return fmt.Errorf("%s description_file must not be whitespace-only", scope)
+		}
+		if sc.Role != "" {
+			if _, err := c.resolveRole(sc.Role); err != nil {
+				return fmt.Errorf("%s role %q: %w", scope, sc.Role, err)
+			}
+		}
+		if sc.Agent != "" && sc.Agent != "auto" && !validKinds[sc.Agent] {
+			return fmt.Errorf("%s unknown agent %q (%s)", scope, sc.Agent, kindList("auto"))
+		}
+		if sc.Priority != nil && (*sc.Priority < 0 || *sc.Priority > 4) {
+			return fmt.Errorf("%s priority %d must be 0-4", scope, *sc.Priority)
+		}
+		if sc.Autonomy != nil {
+			if *sc.Autonomy < 0 || *sc.Autonomy > maxStanding {
+				return fmt.Errorf("%s autonomy %d must be 0-%d (unattended L8/L9 leases are not permitted on standing schedules)", scope, *sc.Autonomy, maxStanding)
+			}
+			if *sc.Autonomy > c.Autonomy.Max {
+				return fmt.Errorf("%s autonomy %d exceeds [autonomy] max (%d)", scope, *sc.Autonomy, c.Autonomy.Max)
+			}
+		}
+		if sc.Lock != "" {
+			if err := validateResourceLockName(sc.Lock); err != nil {
+				return fmt.Errorf("%s lock: %w", scope, err)
+			}
+		}
+		seenRepo := sc.Repo
+		seenRole := sc.Role
+		for _, lbl := range sc.Labels {
+			if lbl == "" || strings.TrimSpace(lbl) != lbl || strings.ContainsAny(lbl, ", \t\r\n") {
+				return fmt.Errorf("%s invalid label %q (must be non-empty without commas or whitespace)", scope, lbl)
+			}
+			if strings.HasPrefix(lbl, scheduleLabel) {
+				return fmt.Errorf("%s label %q is not allowed (%s labels are managed automatically)", scope, lbl, scheduleLabel)
+			}
+			if strings.HasPrefix(lbl, levelLabel) || lbl == LabelAutonomous || lbl == LabelSupervised {
+				return fmt.Errorf("%s label %q is not allowed (use the autonomy field instead)", scope, lbl)
+			}
+			if lockName, ok := strings.CutPrefix(lbl, resourceLockLabel); ok {
+				if err := validateResourceLockName(lockName); err != nil {
+					return fmt.Errorf("%s label %q: %w", scope, lbl, err)
+				}
+			}
+			if repoKey, ok := strings.CutPrefix(lbl, repoLabel); ok {
+				if _, known := c.Repos[repoKey]; !known {
+					return fmt.Errorf("%s label %q references unknown repo %q", scope, lbl, repoKey)
+				}
+				if seenRepo != "" && seenRepo != repoKey {
+					return fmt.Errorf("%s label %q conflicts with repo %q", scope, lbl, seenRepo)
+				}
+				seenRepo = repoKey
+			}
+			if roleName, ok := strings.CutPrefix(lbl, roleLabel); ok {
+				if _, err := c.resolveRole(roleName); err != nil {
+					return fmt.Errorf("%s label %q: %w", scope, lbl, err)
+				}
+				if seenRole != "" && seenRole != roleName {
+					return fmt.Errorf("%s label %q conflicts with role %q", scope, lbl, seenRole)
+				}
+				seenRole = roleName
+			}
+		}
+	}
+	return nil
+}
+
+// DesktopConfig is [desktop]: controls event-driven desktop notifications
+// delivered via notify-send. Omitted booleans default to true (on);
+// cooldown_seconds defaults to 60 (0 disables cooldown).
+type DesktopConfig struct {
+	// Enabled turns ticker desktop notifications on or off (default true).
+	Enabled *bool `toml:"enabled"`
+	// PRMerged notifies when a tracked PR merges (default true).
+	PRMerged *bool `toml:"pr_merged"`
+	// PRGreen notifies when an open non-draft PR's checks are green and it is
+	// awaiting review (default true).
+	PRGreen *bool `toml:"pr_green"`
+	// PRReady notifies when an open PR becomes ready to merge (default true).
+	PRReady *bool `toml:"pr_ready"`
+	// NeedsMe notifies when a bead enters needs_me or a worker hits an
+	// approval prompt (default true).
+	NeedsMe *bool `toml:"needs_me"`
+	// Blocked notifies when a bead enters blocked status (default true).
+	Blocked *bool `toml:"blocked"`
+	// NeedsMeSummary includes the bead ID and a concise 1-line sanitized
+	// summary on needs_me notifications (default true). Set false for fixed
+	// generic wording with no bead ID or note summary.
+	NeedsMeSummary *bool `toml:"needs_me_summary"`
+	// CooldownSeconds is the minimum interval between desktop notifications
+	// so bursts coalesce into one alert (default 60; 0 disables cooldown).
+	CooldownSeconds *int `toml:"cooldown_seconds"`
+}
+
+func desktopBool(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func (c DesktopConfig) enabled() bool               { return desktopBool(c.Enabled, true) }
+func (c DesktopConfig) notifyPRMerged() bool        { return c.enabled() && desktopBool(c.PRMerged, true) }
+func (c DesktopConfig) notifyPRGreen() bool         { return c.enabled() && desktopBool(c.PRGreen, true) }
+func (c DesktopConfig) notifyPRReady() bool         { return c.enabled() && desktopBool(c.PRReady, true) }
+func (c DesktopConfig) notifyNeedsMe() bool         { return c.enabled() && desktopBool(c.NeedsMe, true) }
+func (c DesktopConfig) notifyBlocked() bool         { return c.enabled() && desktopBool(c.Blocked, true) }
+func (c DesktopConfig) includeNeedsMeSummary() bool { return desktopBool(c.NeedsMeSummary, true) }
+
+func (c DesktopConfig) allowsMilestone(reason string) bool {
+	switch reason {
+	case "pr_merged":
+		return c.notifyPRMerged()
+	case "pr_green":
+		return c.notifyPRGreen()
+	case "pr_ready":
+		return c.notifyPRReady()
+	default:
+		return false
+	}
+}
+
+func (c DesktopConfig) cooldown() time.Duration {
+	if c.CooldownSeconds == nil {
+		return time.Minute
+	}
+	if *c.CooldownSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(*c.CooldownSeconds) * time.Second
+}
+
+func (c Config) validateDesktop() error {
+	if c.Desktop.CooldownSeconds != nil && *c.Desktop.CooldownSeconds < 0 {
+		return fmt.Errorf("[desktop] cooldown_seconds %d is negative; use 0 to disable cooldown", *c.Desktop.CooldownSeconds)
+	}
+	return nil
+}
+
+func (c Config) validateIgnoreChecks() error {
+	for _, raw := range c.IgnoreChecks {
+		if strings.TrimSpace(raw) == "" {
+			return errors.New("ignore_checks contains an empty pattern")
+		}
+		if _, err := path.Match(strings.ToLower(raw), ""); err != nil {
+			return fmt.Errorf("ignore_checks pattern %q: %w", raw, err)
+		}
+	}
+	return nil
+}
+
+const defaultReviewSecurityRole = "security-review"
+
+// ReviewConfig is [review] in config.toml: optional settings for bounded
+// implementer <-> reviewer ping-pong loops and path-based security-review
+// role routing.
+type ReviewConfig struct {
+	// SecurityPaths lists repository-relative glob patterns (supporting **
+	// across directories and path.Match segment wildcards, e.g. "**/auth/**",
+	// "**/iam/**", "**/.github/workflows/**", "**/migrations/**"). When any
+	// changed file in a review diff matches one of these patterns, `review
+	// request --spawn` selects SecurityRole if configured, else reviewer.
+	SecurityPaths []string `toml:"security_paths"`
+	// SecurityRole names the role selected when a diff matches SecurityPaths
+	// and that role is configured (default "security-review"). Falls back to
+	// "reviewer" when the role is not configured.
+	SecurityRole string `toml:"security_role"`
+	// AutoTrigger controls whether review:required implementer beads
+	// automatically invoke `review request --spawn` on a new clean head commit
+	// (default true when unset).
+	AutoTrigger *bool `toml:"auto_trigger"`
+}
+
+func (c ReviewConfig) effectiveSecurityRole() string {
+	if c.SecurityRole != "" {
+		return c.SecurityRole
+	}
+	return defaultReviewSecurityRole
+}
+
+func (c ReviewConfig) autoTriggerEnabled() bool {
+	return desktopBool(c.AutoTrigger, true)
+}
+
+func splitGlobSegments(raw string) []string {
+	s := filepath.ToSlash(raw)
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	s = strings.TrimLeft(s, "/")
+	var segs []string
+	for _, part := range strings.Split(s, "/") {
+		if part == "" {
+			continue
+		}
+		if part == "**" && len(segs) > 0 && segs[len(segs)-1] == "**" {
+			continue
+		}
+		segs = append(segs, part)
+	}
+	return segs
+}
+
+func validateReviewPathGlob(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("[review] security_paths contains an empty pattern")
+	}
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("[review] security_paths pattern %q must not have surrounding whitespace", raw)
+	}
+	segs := splitGlobSegments(raw)
+	if len(segs) == 0 {
+		return fmt.Errorf("[review] security_paths pattern %q contains no path segments", raw)
+	}
+	for _, seg := range segs {
+		if seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return fmt.Errorf("[review] security_paths pattern %q: %w", raw, err)
+		}
+	}
+	return nil
+}
+
+// matchPathGlob matches a repository-relative file path against a glob pattern
+// supporting "**" (zero or more path segments) and path.Match segment wildcards.
+func matchPathGlob(pattern, filePath string) bool {
+	if validateReviewPathGlob(pattern) != nil {
+		return false
+	}
+	patSegs := splitGlobSegments(pattern)
+	pathSegs := splitGlobSegments(strings.TrimSpace(filePath))
+	if len(patSegs) == 0 || len(pathSegs) == 0 {
+		return false
+	}
+	m, n := len(patSegs), len(pathSegs)
+	next := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	next[n] = true
+	for i := m - 1; i >= 0; i-- {
+		clear(curr)
+		if patSegs[i] == "**" {
+			curr[n] = next[n]
+			for j := n - 1; j >= 0; j-- {
+				curr[j] = next[j] || curr[j+1]
+			}
+		} else {
+			for j := n - 1; j >= 0; j-- {
+				if ok, err := path.Match(patSegs[i], pathSegs[j]); err == nil && ok {
+					curr[j] = next[j+1]
+				}
+			}
+		}
+		next, curr = curr, next
+	}
+	return next[0]
+}
+
+func (c Config) validateReview() error {
+	r := c.Review
+	if r.SecurityRole != "" {
+		if strings.TrimSpace(r.SecurityRole) != r.SecurityRole || !roleNameRE.MatchString(r.SecurityRole) {
+			return fmt.Errorf("[review] invalid security_role %q (must match ^[a-z0-9][a-z0-9_-]*$)", r.SecurityRole)
+		}
+	}
+	for _, raw := range r.SecurityPaths {
+		if err := validateReviewPathGlob(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const defaultCouncilTimeoutMinutes = 20
+
+// CouncilConfig is one [councils.<name>] table in config.toml: configures a
+// multi-model planning council with isolated read-only member panelists and a
+// blind fact-checking chair role.
+type CouncilConfig struct {
+	// Members lists >=2 unique role names referencing built-in or configured
+	// [roles.<name>] presets that independently produce planning artifacts.
+	Members []string `toml:"members"`
+	// Chair names the built-in or configured [roles.<name>] preset that
+	// fact-checks and synthesizes submitted member plans.
+	Chair string `toml:"chair"`
+	// Anonymize controls whether member plans are anonymized as Plan A,
+	// Plan B, ... with zero role/model leakage before chair synthesis
+	// (default true).
+	Anonymize *bool `toml:"anonymize"`
+	// MinQuorum is the minimum number of submitted member plans required to
+	// advance to chair synthesis at deadline (default len(members); must
+	// satisfy 1 <= min_quorum <= len(members)).
+	MinQuorum int `toml:"min_quorum"`
+	// TimeoutMinutes is the fan-out deadline in minutes (default 20; must be > 0).
+	TimeoutMinutes int `toml:"timeout_minutes"`
+	// AutoCleanup controls whether helper member and chair beads are
+	// automatically closed and resolved once synthesis completes (default true).
+	AutoCleanup *bool `toml:"auto_cleanup"`
+}
+
+func (c CouncilConfig) anonymizeEnabled() bool   { return desktopBool(c.Anonymize, true) }
+func (c CouncilConfig) autoCleanupEnabled() bool { return desktopBool(c.AutoCleanup, true) }
+
+func (c CouncilConfig) effectiveMinQuorum() int {
+	if c.MinQuorum > 0 {
+		return c.MinQuorum
+	}
+	return len(c.Members)
+}
+
+func (c CouncilConfig) effectiveTimeoutMinutes() int {
+	if c.TimeoutMinutes > 0 {
+		return c.TimeoutMinutes
+	}
+	return defaultCouncilTimeoutMinutes
+}
+
+func (c CouncilConfig) effectiveTimeout() time.Duration {
+	return time.Duration(c.effectiveTimeoutMinutes()) * time.Minute
+}
+
+func (c Config) validateCouncilRoles(scope string, members []string, chair string) error {
+	if len(members) < 2 {
+		return fmt.Errorf("%s members requires at least 2 unique roles (got %d)", scope, len(members))
+	}
+	seen := make(map[string]bool, len(members))
+	for _, raw := range members {
+		if raw == "" || strings.TrimSpace(raw) != raw {
+			return fmt.Errorf("%s member role %q must be non-empty without surrounding whitespace", scope, raw)
+		}
+		if seen[raw] {
+			return fmt.Errorf("%s duplicate member role %q", scope, raw)
+		}
+		seen[raw] = true
+		if _, err := c.resolveRole(raw); err != nil {
+			return fmt.Errorf("%s member role %q: %w", scope, raw, err)
+		}
+	}
+	if chair == "" || strings.TrimSpace(chair) != chair {
+		return fmt.Errorf("%s chair role is required and must not have surrounding whitespace", scope)
+	}
+	if _, err := c.resolveRole(chair); err != nil {
+		return fmt.Errorf("%s chair role %q: %w", scope, chair, err)
+	}
+	return nil
+}
+
+// validateCouncils fails closed on invalid [councils.<name>] tables.
+func (c Config) validateCouncils(md *toml.MetaData) error {
+	for _, name := range slices.Sorted(maps.Keys(c.Councils)) {
+		if name == "" || strings.TrimSpace(name) != name || !roleNameRE.MatchString(name) {
+			return fmt.Errorf("[councils.%s] invalid council name (must match ^[a-z0-9][a-z0-9_-]*$)", name)
+		}
+		cc := c.Councils[name]
+		scope := fmt.Sprintf("[councils.%s]", name)
+		if err := c.validateCouncilRoles(scope, cc.Members, cc.Chair); err != nil {
+			return err
+		}
+		minQuorumDefined := md != nil && md.IsDefined("councils", name, "min_quorum")
+		if cc.MinQuorum < 0 || (cc.MinQuorum == 0 && minQuorumDefined) || cc.MinQuorum > len(cc.Members) {
+			return fmt.Errorf("%s min_quorum %d must be between 1 and %d", scope, cc.MinQuorum, len(cc.Members))
+		}
+		timeoutDefined := md != nil && md.IsDefined("councils", name, "timeout_minutes")
+		if cc.TimeoutMinutes < 0 || (cc.TimeoutMinutes == 0 && timeoutDefined) {
+			return fmt.Errorf("%s timeout_minutes %d must be > 0", scope, cc.TimeoutMinutes)
+		}
+	}
+	return nil
+}
+
+const (
+	defaultNotifyTimeoutSeconds  = 5
+	maxNotifyTimeoutSeconds      = 30
+	defaultNotifyCooldownSeconds = 30
+)
+
+var notifyAllEvents = []string{
+	"pr_merged",
+	"pr_green",
+	"pr_ready",
+	"needs_me",
+	"blocked",
+	"worker_blocked",
+	"inbox_runner",
+}
+
+var notifyKnownEvents = map[string]bool{
+	"pr_merged":      true,
+	"pr_green":       true,
+	"pr_ready":       true,
+	"needs_me":       true,
+	"blocked":        true,
+	"worker_blocked": true,
+	"inbox_runner":   true,
+}
+
+// NotifyConfig is [notify] in config.toml: opt-in generic outbound notification
+// sinks (webhooks and commands). Empty/disabled by default so upgrading changes
+// nothing until configured.
+type NotifyConfig struct {
+	// Enabled turns configured outbound notification sinks on or off
+	// (default true when at least one sink is configured).
+	Enabled  *bool                 `toml:"enabled"`
+	Webhooks []NotifyWebhookConfig `toml:"webhooks"`
+	Commands []NotifyCommandConfig `toml:"commands"`
+}
+
+// NotifyWebhookConfig is one [[notify.webhooks]] sink.
+type NotifyWebhookConfig struct {
+	Name            string            `toml:"name"`
+	URL             string            `toml:"url"`
+	URLEnv          string            `toml:"url_env"`
+	Headers         map[string]string `toml:"headers"`
+	HeaderEnvs      map[string]string `toml:"header_envs"`
+	Events          []string          `toml:"events"`
+	Format          string            `toml:"format"`
+	TimeoutSeconds  *int              `toml:"timeout_seconds"`
+	CooldownSeconds *int              `toml:"cooldown_seconds"`
+}
+
+// NotifyCommandConfig is one [[notify.commands]] sink.
+type NotifyCommandConfig struct {
+	Name            string   `toml:"name"`
+	Argv            []string `toml:"argv"`
+	Events          []string `toml:"events"`
+	TimeoutSeconds  *int     `toml:"timeout_seconds"`
+	CooldownSeconds *int     `toml:"cooldown_seconds"`
+}
+
+func (c NotifyConfig) hasSinks() bool { return len(c.Webhooks) > 0 || len(c.Commands) > 0 }
+func (c NotifyConfig) enabled() bool  { return c.hasSinks() && desktopBool(c.Enabled, true) }
+
+func notifyTimeout(p *int) time.Duration {
+	if p == nil || *p <= 0 {
+		return defaultNotifyTimeoutSeconds * time.Second
+	}
+	secs := min(*p, maxNotifyTimeoutSeconds)
+	return time.Duration(secs) * time.Second
+}
+
+func notifyCooldown(p *int) time.Duration {
+	if p == nil {
+		return defaultNotifyCooldownSeconds * time.Second
+	}
+	if *p <= 0 {
+		return 0
+	}
+	return time.Duration(*p) * time.Second
+}
+
+func notifyEffectiveEvents(events []string) []string {
+	if events == nil {
+		return slices.Clone(notifyAllEvents)
+	}
+	seen := make(map[string]bool, len(events))
+	out := make([]string, 0, len(events))
+	for _, ev := range events {
+		if !seen[ev] {
+			seen[ev] = true
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func (w NotifyWebhookConfig) effectiveFormat() string {
+	if w.Format == "" {
+		return "json"
+	}
+	return w.Format
+}
+
+func (w NotifyWebhookConfig) timeout() time.Duration    { return notifyTimeout(w.TimeoutSeconds) }
+func (w NotifyWebhookConfig) cooldown() time.Duration   { return notifyCooldown(w.CooldownSeconds) }
+func (w NotifyWebhookConfig) effectiveEvents() []string { return notifyEffectiveEvents(w.Events) }
+func (w NotifyWebhookConfig) subscribes(event string) bool {
+	return slices.Contains(w.effectiveEvents(), event)
+}
+
+func (c NotifyCommandConfig) timeout() time.Duration    { return notifyTimeout(c.TimeoutSeconds) }
+func (c NotifyCommandConfig) cooldown() time.Duration   { return notifyCooldown(c.CooldownSeconds) }
+func (c NotifyCommandConfig) effectiveEvents() []string { return notifyEffectiveEvents(c.Events) }
+func (c NotifyCommandConfig) subscribes(event string) bool {
+	return slices.Contains(c.effectiveEvents(), event)
+}
+
+var httpHeaderNameRE = regexp.MustCompile(`^[!#$%&'*+\-.^_` + "`" + `|~0-9A-Za-z]+$`)
+
+func validateNotifyURL(raw string) (*url.URL, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return nil, errors.New("URL must be non-empty without surrounding whitespace")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New("invalid URL syntax")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		if scheme == "" {
+			return nil, errors.New("URL must include http:// or https:// scheme")
+		}
+		return nil, fmt.Errorf("disallowed URL scheme %q (only http and https are allowed)", scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("URL must include a host")
+	}
+	return u, nil
+}
+
+func validateNotifySinkCommon(kind, name string, events []string, timeoutSec, cooldownSec *int, seen map[string]bool) error {
+	if name == "" || strings.TrimSpace(name) != name {
+		return fmt.Errorf("[notify.%s] name must be non-empty without surrounding whitespace", kind)
+	}
+	if seen[name] {
+		return fmt.Errorf("[notify] duplicate sink name %q", name)
+	}
+	seen[name] = true
+	if events != nil && len(events) == 0 {
+		return fmt.Errorf("[notify.%s %q] events must not be empty (omit to subscribe to all events)", kind, name)
+	}
+	for _, ev := range events {
+		if !notifyKnownEvents[ev] {
+			return fmt.Errorf("[notify.%s %q] unknown event %q", kind, name, ev)
+		}
+	}
+	if timeoutSec != nil && *timeoutSec < 0 {
+		return fmt.Errorf("[notify.%s %q] timeout_seconds %d is negative", kind, name, *timeoutSec)
+	}
+	if cooldownSec != nil && *cooldownSec < 0 {
+		return fmt.Errorf("[notify.%s %q] cooldown_seconds %d is negative; use 0 to disable cooldown", kind, name, *cooldownSec)
+	}
+	return nil
+}
+
+func (c Config) validateNotify() error {
+	seen := make(map[string]bool, len(c.Notify.Webhooks)+len(c.Notify.Commands))
+	for _, w := range c.Notify.Webhooks {
+		if err := validateNotifySinkCommon("webhooks", w.Name, w.Events, w.TimeoutSeconds, w.CooldownSeconds, seen); err != nil {
+			return err
+		}
+		hasURL := strings.TrimSpace(w.URL) != ""
+		hasURLEnv := strings.TrimSpace(w.URLEnv) != ""
+		if hasURL == hasURLEnv {
+			return fmt.Errorf("[notify.webhooks %q] set exactly one of url or url_env", w.Name)
+		}
+		if hasURL {
+			if _, err := validateNotifyURL(w.URL); err != nil {
+				return fmt.Errorf("[notify.webhooks %q] url: %v", w.Name, err)
+			}
+		}
+		if hasURLEnv && !envNameRE.MatchString(w.URLEnv) {
+			return fmt.Errorf("[notify.webhooks %q] invalid url_env %q", w.Name, w.URLEnv)
+		}
+		if w.Format != "" && w.Format != "json" && w.Format != "text" {
+			return fmt.Errorf("[notify.webhooks %q] unknown format %q (want json or text)", w.Name, w.Format)
+		}
+		headerKeys := make(map[string]string, len(w.Headers)+len(w.HeaderEnvs))
+		for k, v := range w.Headers {
+			if !httpHeaderNameRE.MatchString(k) {
+				return fmt.Errorf("[notify.webhooks %q] invalid header name %q", w.Name, k)
+			}
+			if strings.ContainsAny(v, "\r\n") {
+				return fmt.Errorf("[notify.webhooks %q] header %q value must not contain CR or LF", w.Name, k)
+			}
+			canon := http.CanonicalHeaderKey(k)
+			if prev, dup := headerKeys[canon]; dup {
+				return fmt.Errorf("[notify.webhooks %q] duplicate header %q (conflicts with %q)", w.Name, k, prev)
+			}
+			headerKeys[canon] = k
+		}
+		for k, envVar := range w.HeaderEnvs {
+			if !httpHeaderNameRE.MatchString(k) {
+				return fmt.Errorf("[notify.webhooks %q] invalid header_envs header name %q", w.Name, k)
+			}
+			if !envNameRE.MatchString(envVar) {
+				return fmt.Errorf("[notify.webhooks %q] header_envs[%q] invalid env var %q", w.Name, k, envVar)
+			}
+			canon := http.CanonicalHeaderKey(k)
+			if prev, dup := headerKeys[canon]; dup {
+				return fmt.Errorf("[notify.webhooks %q] header %q conflicts with %q", w.Name, k, prev)
+			}
+			headerKeys[canon] = k
+		}
+	}
+	for _, cmd := range c.Notify.Commands {
+		if err := validateNotifySinkCommon("commands", cmd.Name, cmd.Events, cmd.TimeoutSeconds, cmd.CooldownSeconds, seen); err != nil {
+			return err
+		}
+		if len(cmd.Argv) == 0 || strings.TrimSpace(cmd.Argv[0]) == "" {
+			return fmt.Errorf("[notify.commands %q] argv must be non-empty", cmd.Name)
+		}
+	}
+	return nil
 }
 
 // TapConfig is [tap]: the approval-tap endpoint the ticker runs. Devices are
@@ -163,24 +1016,57 @@ type AgentConfig struct {
 	// AskTimeout (pi only) is how long a worker waits for that answer before
 	// it blocks the command anyway (default 10m).
 	AskTimeout string `toml:"ask_timeout"`
+	// The pi virtual-model router (pi/router.ts, docs/pi.md): the ordered
+	// physical model chains quartermaster/worker-auto and
+	// quartermaster/coordinator-auto route through (defaulting to
+	// Antigravity Neon XHigh, then Claude, then OpenAI), optional per-model
+	// :thinking suffixes (e.g. anthropic/claude-opus-5-5:high), global
+	// switch/recover headroom thresholds (percent left in the tightest live
+	// window), and optional per-provider threshold/recover overrides under
+	// [agents.pi.router_providers.<provider>]. router_worker_model,
+	// router_coordinator_model and router_fallback_model remain supported
+	// for backward compatibility.
+	RouterWorkerModels      []string                        `toml:"router_worker_models"`
+	RouterCoordinatorModels []string                        `toml:"router_coordinator_models"`
+	RouterWorkerModel       string                          `toml:"router_worker_model"`
+	RouterCoordinatorModel  string                          `toml:"router_coordinator_model"`
+	RouterFallbackModel     string                          `toml:"router_fallback_model"`
+	RouterThreshold         *float64                        `toml:"router_threshold"`
+	RouterRecover           *float64                        `toml:"router_recover"`
+	RouterProviders         map[string]RouterProviderConfig `toml:"router_providers"`
+}
+
+// RouterProviderConfig is [agents.pi.router_providers.<provider>]: optional
+// per-provider headroom thresholds for the pi virtual-model router. Omitted
+// bounds inherit [agents.pi] router_threshold / router_recover.
+type RouterProviderConfig struct {
+	Threshold *float64 `toml:"threshold"`
+	Recover   *float64 `toml:"recover"`
 }
 
 // defaultAgentArgs apply to a kind with no [agents.<kind>] table. Muse's
 // sandbox scrubs the environment (BEADS_DIR) and blocks gh's credentials, so
 // a sandboxed Muse worker can't use bd or open a PR. Its :auto-review profile
 // keeps the approval judge but lets the judge, not a human, decide, so an
-// unattended worker doesn't wait on a prompt nobody is watching.
+// unattended worker doesn't wait on a prompt nobody is watching. agy's Auto
+// mode is the same idea (a review judge for commands that would leave its
+// sandbox); it is agy's own default, pinned here so a saved /config mode
+// such as plan doesn't silently turn a worker into a planner.
 var defaultAgentArgs = map[string][]string{
+	"agy":  {"--mode", "auto"},
 	"muse": {"--disable-sandbox", "--permission-profile", ":auto-review"},
 	// pi: --approve trusts the worktree's own .pi resources, since a fresh
-	// worktree has no saved trust decision to skip the prompt with.
-	"pi": {"--approve", "--model", piWorkerModel},
+	// worktree has no saved trust decision to skip the prompt with. The
+	// model is quartermaster's virtual auto model: Antigravity Neon XHigh
+	// first, failing over through Claude and OpenAI on low quota or errors
+	// (pi/router.ts). A physical --model in [agents.pi] args opts out.
+	"pi": {"--approve", "--model", piWorkerVirtualModel},
 }
 
 // defaultCoordinatorArgs apply when a kind runs the coordinator and has no
 // [agents.<kind>] table.
 var defaultCoordinatorArgs = map[string][]string{
-	"pi": {"--approve", "--model", piCoordinatorModel},
+	"pi": {"--approve", "--model", piCoordinatorVirtualModel},
 }
 
 // defaultBypassArgs are each kind's switch for its own permission checks,
@@ -222,6 +1108,9 @@ func (c Config) validateAgents() error {
 		return fmt.Errorf("unknown worker_backend %q (herdr or pi-rpc)", c.WorkerBackend)
 	}
 	if err := c.validatePiAsk(); err != nil {
+		return err
+	}
+	if err := c.validatePiRouter(); err != nil {
 		return err
 	}
 	for kind, a := range c.Agents {
@@ -286,9 +1175,185 @@ func (c Config) launchBypass(b Bead, host string) bool {
 	return lvl == 9 && host == localHost
 }
 
+const (
+	defaultOperatorName   = "human"
+	legacyOperatorAlias   = "TJ"
+	defaultFallbackPrefix = "qm/"
+)
+
+var reservedOperatorNames = []string{
+	"coordinator",
+	"worker",
+	"ticker",
+	"inbox-runner",
+	"dial",
+	"reviewer",
+}
+
+// currentUsername resolves the current OS username for deriving the default
+// branch_prefix; tests override it to cover arbitrary usernames and failures.
+var currentUsername = func() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	return u.Username, nil
+}
+
+// sanitizeBranchPrefix converts an OS username into a safe lowercase git
+// branch prefix "<user>/", falling back to "qm/" when unavailable or empty.
+func sanitizeBranchPrefix(username string) string {
+	if idx := strings.LastIndexAny(username, `\/`); idx >= 0 {
+		username = username[idx+1:]
+	}
+	username = strings.ToLower(strings.TrimSpace(username))
+	var b strings.Builder
+	for _, r := range username {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	for strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", ".")
+	}
+	for {
+		trimmed := strings.TrimRight(s, ".-")
+		if strings.HasSuffix(trimmed, ".lock") {
+			s = strings.TrimSuffix(trimmed, ".lock")
+			continue
+		}
+		s = trimmed
+		break
+	}
+	s = strings.Trim(s, ".-")
+	if s == "" || s == "_" {
+		return defaultFallbackPrefix
+	}
+	return s + "/"
+}
+
+func defaultBranchPrefix() string {
+	name, err := currentUsername()
+	if err != nil {
+		return defaultFallbackPrefix
+	}
+	return sanitizeBranchPrefix(name)
+}
+
+// operatorName returns the configured human operator name, or "human" when
+// operator is unset.
+func (c Config) operatorName() string {
+	if s := strings.TrimSpace(c.Operator); s != "" {
+		return s
+	}
+	return defaultOperatorName
+}
+
+// isOperator reports whether by identifies the human operator. It accepts
+// "human", "operator", the configured Operator (when non-empty), and the
+// backwards-compatible legacy "TJ" alias.
+func (c Config) isOperator(by string) bool {
+	by = strings.TrimSpace(by)
+	if by == "" {
+		return false
+	}
+	if by == defaultOperatorName || by == "operator" || by == legacyOperatorAlias {
+		return true
+	}
+	if op := strings.TrimSpace(c.Operator); op != "" && by == op {
+		return true
+	}
+	return false
+}
+
+func (c Config) validateOperator() error {
+	op := strings.TrimSpace(c.Operator)
+	if op == "" {
+		return nil
+	}
+	for _, r := range op {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("operator %q contains control characters", c.Operator)
+		}
+	}
+	lower := strings.ToLower(op)
+	if slices.Contains(reservedOperatorNames, lower) {
+		return fmt.Errorf("operator %q conflicts with reserved automated actor name", op)
+	}
+	return nil
+}
+
+// answeredByOperatorActor reports whether line credits the human operator
+// immediately after "[<hash>] by " (never matching trailing prose) and returns
+// the matched actor token.
+func (c Config) answeredByOperatorActor(line, hash string) (string, bool) {
+	if hash == "" {
+		return "", false
+	}
+	needle := "[" + hash + "] by "
+	_, after, ok := strings.Cut(line, needle)
+	if !ok {
+		return "", false
+	}
+	if op := strings.TrimSpace(c.Operator); op != "" {
+		if rest, ok := strings.CutPrefix(after, op); ok && isActorDelimiter(rest) {
+			return op, true
+		}
+	}
+	for _, alias := range []string{defaultOperatorName, "operator", legacyOperatorAlias} {
+		if rest, ok := strings.CutPrefix(after, alias); ok && isActorDelimiter(rest) {
+			return alias, true
+		}
+	}
+	return "", false
+}
+
+func isActorDelimiter(rest string) bool {
+	return rest == "" || rest[0] == ' ' || rest[0] == ':'
+}
+
+var activeOperator atomic.Pointer[string]
+
+func setActiveOperator(op string) {
+	op = strings.TrimSpace(op)
+	if op == "" {
+		activeOperator.Store(nil)
+		return
+	}
+	activeOperator.Store(&op)
+}
+
+func activeOperatorName() string {
+	if p := activeOperator.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// hasOperatorNotePrefix reports whether a bead note starts with an operator
+// prefix ("HUMAN ", "OPERATOR ", the configured operator, or legacy "TJ ").
+func (c Config) hasOperatorNotePrefix(note string) bool {
+	if strings.HasPrefix(note, "HUMAN ") || strings.HasPrefix(note, "human ") ||
+		strings.HasPrefix(note, "OPERATOR ") || strings.HasPrefix(note, "operator ") ||
+		strings.HasPrefix(note, legacyOperatorAlias+" ") {
+		return true
+	}
+	if op := strings.TrimSpace(c.Operator); op != "" {
+		if strings.HasPrefix(note, op+" ") || strings.HasPrefix(note, strings.ToUpper(op)+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOperatorNotePrefix(note string) bool {
+	return (Config{Operator: activeOperatorName()}).hasOperatorNotePrefix(note)
+}
+
 func defaultConfig() Config {
 	return Config{
-		BranchPrefix:          "tj/",
+		BranchPrefix:          defaultBranchPrefix(),
 		BaseBranch:            "main",
 		WorkerAgent:           "claude",
 		CoordinatorAgent:      "claude",
@@ -298,11 +1363,33 @@ func defaultConfig() Config {
 		IdleSeconds:           60,
 		Nudge:                 true,
 		PromptDebounceSeconds: 90,
+		ReviewBumpHours:       4,
 		VerifyMinutes:         60,
 		StaleDays:             3,
 		VerifyMax:             20,
 		GHMinRemaining:        1000,
 		Autonomy:              AutonomyConfig{Level: 4, Max: maxStanding, Widespread: 5, Budget: BudgetConfig{Steps: 30, Applies: 3, Dispatches: 5}},
+		StallRetry:            StallRetryConfig{MaxRetries: defaultStallMaxRetries, BackoffSeconds: defaultStallBackoffSeconds},
+		OrphanFinish: OrphanFinishConfig{
+			IntervalSeconds: defaultOrphanFinishIntervalSeconds,
+			GraceSeconds:    defaultOrphanFinishGraceSeconds,
+			MaxPerPass:      defaultOrphanFinishMaxPerPass,
+		},
+		InboxRunner: InboxRunnerConfig{
+			Enabled:         false,
+			IdleSeconds:     defaultInboxRunnerIdleSeconds,
+			CooldownSeconds: defaultInboxRunnerCooldownSeconds,
+			TimeoutSeconds:  defaultInboxRunnerTimeoutSeconds,
+			MaxAttempts:     defaultInboxRunnerMaxAttempts,
+			Kinds:           slices.Clone(defaultInboxRunnerKinds),
+		},
+		CIRerun: CIRerunConfig{
+			MaxReruns: defaultCIRerunMaxReruns,
+		},
+		Autoresearch: AutoresearchConfig{
+			DefaultMaxIterations: defaultAutoresearchMaxIterations,
+			MaxIterationsCap:     defaultAutoresearchMaxCap,
+		},
 	}
 }
 
@@ -440,6 +1527,20 @@ func loadConfig() (Config, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return cfg, err
 	}
+	cfg.ghSecondsSet = md.IsDefined("gh_seconds")
+	if cfg.GHSeconds < 0 {
+		return cfg, fmt.Errorf("gh_seconds %d is negative; use 0 to disable periodic gh polling", cfg.GHSeconds)
+	}
+	cfg.Operator = strings.TrimSpace(cfg.Operator)
+	if err := cfg.validateOperator(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateForge(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateTracker(); err != nil {
+		return cfg, err
+	}
 	cfg.Autonomy.migrate(md.IsDefined("autonomy", "level"))
 	if err := cfg.Autonomy.validate(); err != nil {
 		return cfg, err
@@ -457,17 +1558,89 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	setMux(cfg.Mux)
+	for name, role := range cfg.Roles {
+		if role.InstructionsFile != "" {
+			role.InstructionsFile = expandHome(role.InstructionsFile)
+			cfg.Roles[name] = role
+		}
+	}
+	for name, sc := range cfg.Schedules {
+		if sc.DescriptionFile != "" {
+			sc.DescriptionFile = expandHome(sc.DescriptionFile)
+			cfg.Schedules[name] = sc
+		}
+	}
 	if err := cfg.validateHosts(); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateAgents(); err != nil {
 		return cfg, err
 	}
+	if err := cfg.validateRoles(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateSchedules(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateDistill(&md); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateCouncils(&md); err != nil {
+		return cfg, err
+	}
 	if err := cfg.validateTap(); err != nil {
 		return cfg, err
 	}
+	if err := cfg.validateDesktop(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateNotify(); err != nil {
+		return cfg, err
+	}
+	if cfg.Watches.MaxConcurrent < 0 {
+		return cfg, fmt.Errorf("[watches] max_concurrent %d is negative", cfg.Watches.MaxConcurrent)
+	}
 	if cfg.PromptDebounceSeconds < 0 {
 		return cfg, fmt.Errorf("prompt_debounce_seconds %d is negative; use 0 to disable the prompt debounce", cfg.PromptDebounceSeconds)
+	}
+	if cfg.ReviewBumpHours < 0 {
+		return cfg, fmt.Errorf("review_bump_hours %d is negative; use 0 to disable review bump reminders", cfg.ReviewBumpHours)
+	}
+	if err := cfg.validateIgnoreChecks(); err != nil {
+		return cfg, err
+	}
+	if cfg.NeedsMeParkedDays != nil && *cfg.NeedsMeParkedDays < 0 {
+		return cfg, fmt.Errorf("needs_me_parked_days %d is negative; use 0 to disable age-based parking", *cfg.NeedsMeParkedDays)
+	}
+	if err := cfg.validateStallRetry(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateOrphanFinish(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateInboxRunner(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateCIRerun(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateReview(); err != nil {
+		return cfg, err
+	}
+	if cfg.Autoresearch.ExtensionPath != "" {
+		cfg.Autoresearch.ExtensionPath = expandHome(cfg.Autoresearch.ExtensionPath)
+	}
+	if err := cfg.validateAutoresearch(&md); err != nil {
+		return cfg, err
+	}
+	if cfg.Verifier.MCPConfig != "" {
+		cfg.Verifier.MCPConfig = expandHome(cfg.Verifier.MCPConfig)
+	}
+	for i, p := range cfg.Verifier.DenyPaths {
+		cfg.Verifier.DenyPaths[i] = expandHome(p)
+	}
+	if err := cfg.Verifier.validate(); err != nil {
+		return cfg, err
 	}
 	if cfg.Repo == "" {
 		return cfg, errNoRepo
@@ -480,6 +1653,7 @@ func loadConfig() (Config, error) {
 	if os.Getenv("BEADS_DIR") == "" {
 		os.Setenv("BEADS_DIR", cfg.BeadsDir)
 	}
+	setActiveOperator(cfg.Operator)
 	return cfg, nil
 }
 
@@ -550,15 +1724,189 @@ func (c Config) coordSocket() string {
 	return muxCoordSocket(defaultHerdrSocket())
 }
 
+const (
+	forgeGitHub = "github"
+	forgeNone   = "none"
+	forgeAuto   = "auto"
+)
+
+func (c Config) validateForge() error {
+	switch c.Forge {
+	case "", forgeGitHub, forgeNone, forgeAuto:
+		return nil
+	default:
+		return fmt.Errorf("unknown forge %q (github, none, or auto)", c.Forge)
+	}
+}
+
+// forgeMode returns the normalized forge mode: "github" (default when unset),
+// "none", or "auto". Unknown values fail closed as "none".
+func (c Config) forgeMode() string {
+	switch c.Forge {
+	case "", forgeGitHub:
+		return forgeGitHub
+	case forgeNone:
+		return forgeNone
+	case forgeAuto:
+		return forgeAuto
+	default:
+		return forgeNone
+	}
+}
+
+// forgeEnabled reports whether GitHub forge integration may run (false when
+// forge = "none").
+func (c Config) forgeEnabled() bool {
+	return c.forgeMode() != forgeNone
+}
+
+// isGitHubRemoteURL reports whether a git remote URL points to a GitHub host
+// (github.com, ssh.github.com, or *.ghe.com). Local paths, file:// URLs, and
+// non-GitHub hosts (GitLab, Bitbucket, Gerrit, etc.) return false.
+func isGitHubRemoteURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	var host string
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return false
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "ssh", "git":
+			host = u.Hostname()
+		default:
+			return false
+		}
+	} else {
+		// SCP-like syntax: [user@]host:path (reject local paths with '/' or '\' before ':').
+		colon := strings.IndexByte(s, ':')
+		if colon <= 0 || colon == len(s)-1 {
+			return false
+		}
+		left := s[:colon]
+		if strings.ContainsAny(left, `/\`) {
+			return false
+		}
+		if at := strings.LastIndexByte(left, '@'); at >= 0 {
+			left = left[at+1:]
+		}
+		host = left
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return host == "github.com" || host == "ssh.github.com" || (len(host) > len(".ghe.com") && strings.HasSuffix(host, ".ghe.com"))
+}
+
+// repoUsesGitHub reports whether repoDir should use GitHub forge integration:
+// "github" (or "") -> true; "none" -> false; "auto" -> inspects `git remote
+// get-url origin` for a GitHub host, returning false cleanly if absent or
+// non-GitHub.
+func (c Config) repoUsesGitHub(repoDir string) bool {
+	switch c.forgeMode() {
+	case forgeGitHub:
+		return true
+	case forgeNone:
+		return false
+	case forgeAuto:
+		dir := strings.TrimSpace(expandHome(repoDir))
+		if dir == "" {
+			return false
+		}
+		// Homelab fork: a Gitea repo is followed too, through gt (gitea.go).
+		if _, _, ok := giteaRepo(dir); ok {
+			return true
+		}
+		out, err := gitRun(dir, "remote", "get-url", "origin")
+		if err != nil {
+			return false
+		}
+		return isGitHubRemoteURL(out)
+	default:
+		return false
+	}
+}
+
+// githubRepos returns the configured repositories that use GitHub under c.Forge.
+func (c Config) githubRepos() []string {
+	switch c.forgeMode() {
+	case forgeNone:
+		return nil
+	case forgeGitHub:
+		return c.allRepos()
+	case forgeAuto:
+		var candidates []string
+		if strings.TrimSpace(c.Repo) != "" {
+			candidates = append(candidates, filepath.Clean(c.Repo))
+		}
+		for _, name := range slices.Sorted(maps.Keys(c.Repos)) {
+			if strings.TrimSpace(c.Repos[name]) == "" {
+				continue
+			}
+			if p := filepath.Clean(c.Repos[name]); !slices.Contains(candidates, p) {
+				candidates = append(candidates, p)
+			}
+		}
+		var out []string
+		for _, repo := range candidates {
+			if c.repoUsesGitHub(repo) {
+				out = append(out, repo)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// anyRepoUsesGitHub reports whether at least one configured repository uses
+// GitHub under c.Forge.
+func (c Config) anyRepoUsesGitHub() bool {
+	switch c.forgeMode() {
+	case forgeGitHub:
+		return true
+	case forgeAuto:
+		return len(c.githubRepos()) > 0
+	default:
+		return false
+	}
+}
+
+// ghPollingEnabled reports whether periodic gh polling is enabled for at least
+// one configured repository.
+func (c Config) ghPollingEnabled() bool {
+	return c.forgeEnabled() && c.ghEvery() > 0 && c.anyRepoUsesGitHub()
+}
+
 func (c Config) tick() time.Duration { return time.Duration(max(c.TickSeconds, 5)) * time.Second }
 func (c Config) ghEvery() time.Duration {
+	if c.ghSecondsSet && c.GHSeconds == 0 {
+		return 0
+	}
+	if c.GHSeconds <= 0 {
+		return 60 * time.Second
+	}
 	return time.Duration(max(c.GHSeconds, 30)) * time.Second
 }
 func (c Config) verifyEvery() time.Duration {
 	return time.Duration(max(c.VerifyMinutes, 0)) * time.Minute
 }
 func (c Config) staleAge() time.Duration { return time.Duration(max(c.StaleDays, 0)) * 24 * time.Hour }
-func (c Config) idle() time.Duration     { return time.Duration(c.IdleSeconds) * time.Second }
+
+// needsMeParkedAfter is how long an agentless, non-critical needs_me bead may
+// go untouched before views classify it as Parked / Dormant. Unset defaults to
+// defaultNeedsMeParkedDays (7d); 0 disables age-based parking.
+func (c Config) needsMeParkedAfter() time.Duration {
+	if c.NeedsMeParkedDays == nil {
+		return defaultNeedsMeParkedDays * 24 * time.Hour
+	}
+	if *c.NeedsMeParkedDays <= 0 {
+		return 0
+	}
+	return time.Duration(*c.NeedsMeParkedDays) * 24 * time.Hour
+}
+func (c Config) idle() time.Duration { return time.Duration(c.IdleSeconds) * time.Second }
 
 // promptDebounce is the window a worker prompt must keep showing before it
 // surfaces; 0 (or a zero Config that never went through defaultConfig)
@@ -576,6 +1924,17 @@ func (c Config) promptDebounce() time.Duration {
 // absence is a cleared prompt; the same prompt showing again after it is a
 // new instance with a fresh window.
 func (c Config) promptFlap() time.Duration { return 2 * c.tick() }
+
+// reviewBumpAfter is how long a ready_for_review PR head may stay green and
+// REVIEW_REQUIRED without a new human review before emitting one review_bump
+// reminder; 0 (or a zero Config that never went through defaultConfig)
+// disables it.
+func (c Config) reviewBumpAfter() time.Duration {
+	if c.ReviewBumpHours <= 0 {
+		return 0
+	}
+	return time.Duration(c.ReviewBumpHours) * time.Hour
+}
 
 func instructionsPath() string { return filepath.Join(configDir(), "instructions.md") }
 

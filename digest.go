@@ -24,6 +24,8 @@ const (
 	SecInProgress
 	SecReady
 	SecBacklog
+	SecMerged
+	SecRollingOut
 )
 
 var sectionNames = map[Section]string{
@@ -33,6 +35,8 @@ var sectionNames = map[Section]string{
 	SecInProgress: "In progress",
 	SecReady:      "Ready / next",
 	SecBacklog:    "Backlog",
+	SecMerged:     "Merged / closing up",
+	SecRollingOut: "Rolling out",
 }
 
 func (s Section) String() string { return sectionNames[s] }
@@ -58,6 +62,8 @@ type DigestPR struct {
 	State          string    `json:"state"`
 	IsDraft        bool      `json:"isDraft,omitempty"`
 	ReviewDecision string    `json:"reviewDecision,omitempty"`
+	HeadSHA        string    `json:"headRefOid,omitempty"`
+	MergeState     string    `json:"mergeStateStatus,omitempty"`
 	Mergeable      string    `json:"mergeable,omitempty"` // MERGEABLE, CONFLICTING or UNKNOWN
 	MergedAt       time.Time `json:"mergedAt,omitzero"`
 	Checks         string    `json:"checks,omitempty"` // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED or ""
@@ -65,14 +71,19 @@ type DigestPR struct {
 
 // DigestItem is one bead's line in the digest.
 type DigestItem struct {
-	Bead     Bead
-	Section  Section
-	PR       *DigestPR
-	OpenPRs  int
-	Blockers []string // non-closed beads blocking this one, "id (status)"
-	Agent    string   // its herdr agent's status, "" without one
-	Linear   string
-	Stale    bool
+	State        ThreadState
+	Bead         Bead
+	Section      Section
+	PR           *DigestPR
+	OpenPRs      int
+	Blockers     []string // non-closed beads blocking this one, "id (status)"
+	Agent        string   // its herdr agent's status, "" without one
+	Linear       string
+	Stale        bool
+	Parked       bool
+	ParkedReason string
+	parkedKind   string
+	SnoozedUntil time.Time
 }
 
 type Digest struct {
@@ -84,6 +95,9 @@ type Digest struct {
 	// Auto is the AUTO: steps taken since the last digest; Changes lists them
 	// grouped by class.
 	Auto []autoStep
+	// DistillPending holds pending closed-loop distillation proposals when
+	// [distill] is enabled and pending items exist.
+	DistillPending []DistillProposal
 }
 
 // digestState is what the digest remembers between runs: each bead's section,
@@ -94,7 +108,7 @@ type digestState struct {
 	Beads map[string]Section  `json:"beads"`
 	PRs   map[string]DigestPR `json:"prs"`
 	// Auto is how many AUTO: notes each open bead had, to tell which steps
-	// its worker took without TJ since.
+	// its worker took without the operator since.
 	Auto map[string]int `json:"auto,omitempty"`
 }
 
@@ -119,33 +133,48 @@ func saveDigestState(s digestState) error {
 
 // digestInputs is everything a digest is built from, read once per run.
 type digestInputs struct {
-	open   []Bead // every bead that isn't closed
-	closed []Bead // beads closed since the last digest
-	agents map[string]Agent
-	prs    map[string]DigestPR // by URL
-	branch map[string]string   // bead id → the PR URL the ticker found on its branch
+	ticker         TickerState
+	snoozes        SnoozeState
+	cfg            Config
+	open           []Bead // every bead that isn't closed
+	closed         []Bead // beads closed since the last digest
+	agents         map[string]Agent
+	prs            map[string]DigestPR // by URL
+	branch         map[string]string   // bead id → the PR URL the ticker found on its branch
+	distillPending []DistillProposal
 
 	asked, queries int // PRs looked up on GitHub, and the GraphQL queries that took
 }
 
 // digestEnv is the outside world, so a test can build a digest from fixtures.
 type digestEnv struct {
-	open   func() ([]Bead, error)
-	closed func(since time.Time) ([]Bead, error)
-	agents func() ([]Agent, error)
-	ticker func() TickerState
-	lookup func(urls []string) (map[string]DigestPR, int, error)
+	cfg            Config
+	open           func() ([]Bead, error)
+	closed         func(since time.Time) ([]Bead, error)
+	agents         func() ([]Agent, error)
+	ticker         func() TickerState
+	snoozes        func() SnoozeState
+	lookup         func(urls []string) (map[string]DigestPR, int, error)
+	distillPending func() ([]DistillProposal, error)
 }
 
 func liveDigestEnv(cfg Config) digestEnv {
 	return digestEnv{
+		cfg:  cfg,
 		open: func() ([]Bead, error) { return Beads{}.list() },
 		closed: func(since time.Time) ([]Bead, error) {
 			return Beads{}.list("--status", StatusClosed, "--closed-after", since.UTC().Format(time.RFC3339))
 		},
-		agents: newHerdr().on(cfg.coordSocket()).Agents,
-		ticker: loadState,
-		lookup: GH{repo: cfg.Repo}.DigestPRs,
+		agents:  newHerdr().on(cfg.coordSocket()).Agents,
+		ticker:  loadState,
+		snoozes: loadSnoozeState,
+		lookup:  GH{repo: cfg.Repo}.DigestPRs,
+		distillPending: func() ([]DistillProposal, error) {
+			if !cfg.Distill.enabled() {
+				return nil, nil
+			}
+			return loadPendingDistillProposals()
+		},
 	}
 }
 
@@ -155,7 +184,7 @@ func liveDigestEnv(cfg Config) digestEnv {
 func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, error) {
 	var in digestInputs
 	var warnings []string
-	var openErr, closedErr, agentErr error
+	var openErr, closedErr, agentErr, distillErr error
 	var agents []Agent
 	var st TickerState
 	var wg sync.WaitGroup
@@ -165,7 +194,16 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 	}
 	wg.Go(func() { agents, agentErr = env.agents() })
 	wg.Go(func() { st = env.ticker() })
+	if env.distillPending != nil {
+		wg.Go(func() { in.distillPending, distillErr = env.distillPending() })
+	}
 	wg.Wait()
+	in.ticker, in.cfg = st, env.cfg
+	if env.snoozes != nil {
+		in.snoozes = env.snoozes()
+	} else {
+		in.snoozes = loadSnoozeState()
+	}
 	if openErr != nil {
 		return in, nil, openErr
 	}
@@ -174,6 +212,9 @@ func gatherDigest(env digestEnv, prev digestState) (digestInputs, []string, erro
 	}
 	if agentErr != nil {
 		warnings = append(warnings, "herdr agents: "+agentErr.Error())
+	}
+	if distillErr != nil {
+		warnings = append(warnings, "distill proposals: "+distillErr.Error())
 	}
 	in.agents = map[string]Agent{}
 	for _, a := range agents {
@@ -243,72 +284,101 @@ func digestPRURLs(beads []Bead, branch map[string]string) []string {
 	return dedupe(out)
 }
 
-// pickPR is the PR a bead's line shows: its first open one, else the last to
-// merge. It also counts the open ones.
+// pickPR adapts the digest's light observations to the common selector.
 func pickPR(urls []string, prs map[string]DigestPR) (*DigestPR, int) {
-	var best *DigestPR
-	open := 0
+	var candidates []PR
 	for _, u := range urls {
-		pr, ok := prs[u]
-		if !ok {
-			continue
-		}
-		switch {
-		case pr.State == "OPEN":
-			open++
-			if best == nil || best.State != "OPEN" {
-				best = &pr
-			}
-		case pr.State == "MERGED" && (best == nil || best.State == "MERGED" && pr.MergedAt.After(best.MergedAt)):
-			best = &pr
+		if pr, ok := prs[u]; ok {
+			candidates = append(candidates, pr.observation(PR{}))
 		}
 	}
-	return best, open
+	selected := selectPR(candidates)
+	if selected.PR == nil {
+		return nil, selected.Open
+	}
+	pr := prs[selected.PR.URL]
+	return &pr, selected.Open
 }
 
-// sectionFor places a bead. A question for the user outranks everything, an
-// explicit blocked status outranks a PR, and an open PR outranks a blocking
-// dependency, since the PR is what is moving.
-func sectionFor(b Bead, pr *DigestPR, blockers []string, agent string) Section {
+// digestObservation renders a full ticker observation in the digest, including
+// when its separate GitHub lookup is unavailable.
+func digestObservation(p PR) DigestPR {
+	return digestObservationWith(p, nil)
+}
+
+func digestObservationWith(p PR, ignore []string) DigestPR {
+	d := DigestPR{Number: p.Number, URL: p.URL, State: p.State, MergedAt: p.MergedAt,
+		IsDraft: p.IsDraft, HeadSHA: p.HeadSHA, MergeState: p.MergeState, ReviewDecision: p.ReviewDecision}
+	c := summarizeChecksWith(p.Checks, ignore)
 	switch {
-	case b.Status == StatusNeedsMe && agent != "working", b.Status == StatusInProgress && agent == "blocked":
-		return SecNeedsYou
-	case b.Status == StatusBlocked:
-		return SecBlocked
-	case b.Status == StatusInProgress && pr != nil && pr.State == "OPEN":
-		return SecWaiting
-	case len(blockers) > 0:
-		return SecBlocked
-	case b.Status == StatusInProgress, b.Status == StatusNeedsMe:
-		return SecInProgress
-	case b.HasLabel(LabelNext):
-		return SecReady
-	default:
-		return SecBacklog
+	case len(c.Failing) > 0:
+		d.Checks = "FAILURE"
+	case c.Pending > 0:
+		d.Checks = "PENDING"
+	case c.Passing > 0:
+		d.Checks = "SUCCESS"
 	}
+	return d
 }
 
-func staleFor(s Section, b Bead, now time.Time) bool {
-	age := now.Sub(b.UpdatedAt)
-	switch s {
-	case SecNeedsYou:
-		return age > staleNeedsYou
-	case SecWaiting, SecInProgress:
-		return age > staleInProgress
-	case SecBlocked:
-		return age > staleBlocked
+// observation refreshes light fields without inventing merge eligibility.
+// Detailed policy/review evidence is usable only for the same known head.
+func (p DigestPR) observation(cached PR) PR {
+	pr := PR{}
+	if p.HeadSHA != "" && p.HeadSHA == cached.HeadSHA && p.URL == cached.URL {
+		pr = cached
 	}
-	return false
+	pr.Number, pr.URL, pr.State = p.Number, p.URL, p.State
+	pr.IsDraft, pr.ReviewDecision, pr.MergedAt = p.IsDraft, p.ReviewDecision, p.MergedAt
+	pr.HeadSHA, pr.MergeState = p.HeadSHA, p.MergeState
+	pr.Checks = nil
+	if p.Checks != "" {
+		pr.Checks = []Check{{Name: "checks", State: p.Checks}}
+	}
+	return pr
+}
+
+// sectionFor is a coarser presentation of the same state as the sidebar.
+func sectionFor(s ThreadState) Section {
+	switch s.Kind {
+	case ThreadWaiting:
+		return SecNeedsYou
+	case ThreadDelivering:
+		return SecWaiting
+	case ThreadMerged:
+		if s.RollingOut {
+			return SecRollingOut
+		}
+		return SecMerged
+	case ThreadBlocked:
+		return SecBlocked
+	case ThreadQueued:
+		if s.Next {
+			return SecReady
+		}
+		return SecBacklog
+	default:
+		return SecInProgress
+	}
 }
 
 // buildDigest sorts every open bead into its section and notes what changed
 // since prev. It returns the state to remember for the next run.
 func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.Time) (Digest, digestState) {
+	cfg := in.cfg
+	if len(prefixes) > 0 && len(cfg.LinearPrefixes) == 0 {
+		cfg.LinearPrefixes = prefixes
+	}
+	return buildDigestFor(in, prev, cfg, now)
+}
+
+func buildDigestFor(in digestInputs, prev digestState, cfg Config, now time.Time) (Digest, digestState) {
 	d := Digest{At: now, Sections: map[Section][]DigestItem{}, Total: len(in.open)}
 	byID := map[string]Bead{}
 	for _, b := range in.open {
 		byID[b.ID] = b
 	}
+	children := openChildCounts(in.open)
 	next := digestState{At: now, Beads: map[string]Section{}, PRs: map[string]DigestPR{}, Auto: map[string]int{}}
 	prOwner := map[string]string{}
 	for _, b := range in.open {
@@ -318,14 +388,22 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 				blockers = append(blockers, fmt.Sprintf("%s (%s)", blk.ID, blk.Status))
 			}
 		}
-		var agent string
-		if a, ok := in.agents[agentName(b.ID)]; ok {
-			agent = a.Status
-		}
+		th := threadFor(in.cfg, in.ticker, b, in.agents)
+		th.Blockers = blockers
+		th.OpenChildren = children[b.ID]
 		urls := beadPRURLs(b, in.branch)
+		// References to another thread's selected branch are not delivery.
+		urls = slices.DeleteFunc(urls, func(u string) bool {
+			for id, branch := range in.branch {
+				if id != b.ID && branch == u {
+					return true
+				}
+			}
+			return false
+		})
 		var pr *DigestPR
 		var open int
-		if b.Status != StatusOpen {
+		if b.Status != StatusOpen || th.Agent != nil && (th.Agent.Status == "working" || th.Agent.Status == "blocked") {
 			pr, open = pickPR(urls, in.prs)
 			for _, u := range urls {
 				if p, ok := in.prs[u]; ok {
@@ -336,18 +414,50 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 				}
 			}
 		}
-		s := sectionFor(b, pr, blockers, agent)
+		if pr == nil && th.PR != nil && b.Status != StatusOpen {
+			fallback := digestObservationWith(*th.PR, in.cfg.IgnoreChecks)
+			pr = &fallback
+			if fallback.State == "OPEN" {
+				open = 1
+			}
+			if fallback.URL != "" {
+				next.PRs[fallback.URL], prOwner[fallback.URL] = fallback, b.ID
+			}
+		}
+		if pr != nil {
+			cached := PR{}
+			if th.PR != nil {
+				cached = *th.PR
+			}
+			observation := pr.observation(cached)
+			th.PR, th.Checks = &observation, summarizeChecks(observation.Checks)
+		}
+		th = th.derive()
+		state := th.derived()
+		s := sectionFor(state)
 		next.Beads[b.ID] = s
 		if n := len(autoNotes(b.Notes)); n > 0 {
 			next.Auto[b.ID] = n
 		}
-		d.Sections[s] = append(d.Sections[s], DigestItem{
-			Bead: b, Section: s, PR: pr, OpenPRs: open, Blockers: blockers, Agent: agent,
-			Linear: linearKey(b, prefixes), Stale: staleFor(s, b, now),
-		})
+		item := DigestItem{
+			State: state, Bead: b, Section: s, PR: pr, OpenPRs: open, Blockers: blockers, Agent: state.Agent,
+			Linear: cfg.linearKey(b), Stale: state.stale(now),
+		}
+		if s == SecNeedsYou {
+			if parked, kind, until := classifyNeedsYou(in.cfg, th, in.snoozes, now); parked {
+				item.Parked = true
+				item.parkedKind = kind
+				item.SnoozedUntil = until
+				item.ParkedReason = formatParkedReason(kind, until, b.UpdatedAt, now)
+			}
+		}
+		d.Sections[s] = append(d.Sections[s], item)
 	}
 	for s, items := range d.Sections {
 		sort.SliceStable(items, func(i, j int) bool {
+			if s == SecNeedsYou && items[i].Parked != items[j].Parked {
+				return !items[i].Parked
+			}
 			a, b := items[i].Bead, items[j].Bead
 			if a.Priority != b.Priority {
 				return a.Priority < b.Priority
@@ -361,11 +471,19 @@ func buildDigest(in digestInputs, prev digestState, prefixes []string, now time.
 	d.Changes = digestChanges(prev, next, byID, prOwner, in.closed)
 	d.Auto = autoChanges(prev, append(slices.Clone(in.open), in.closed...))
 	d.Changes = append(d.Changes, autoLines(d.Auto)...)
+	if cfg.Distill.enabled() && len(in.distillPending) > 0 {
+		for _, p := range in.distillPending {
+			if p.Status == distillStatusPending {
+				d.DistillPending = append(d.DistillPending, p)
+			}
+		}
+		sortDistillProposals(d.DistillPending)
+	}
 	return d, next
 }
 
 // autoChanges are the AUTO: notes added since the last digest, so every step
-// a worker took without TJ is in front of them once. Notes have no
+// a worker took without the operator is in front of them once. Notes have no
 // timestamps: what is new is what lies past the last count. The first digest
 // has nothing to compare with, so it reports nothing.
 func autoChanges(prev digestState, beads []Bead) []autoStep {
@@ -506,6 +624,9 @@ func itemLine(it DigestItem, now time.Time) string {
 		age = "STALE since " + ago(b.UpdatedAt, now)
 	}
 	parts = append(parts, age)
+	if it.Parked && it.ParkedReason != "" {
+		parts = append(parts, it.ParkedReason)
+	}
 	if it.Linear != "" {
 		parts = append(parts, it.Linear)
 	}
@@ -516,30 +637,30 @@ func itemLine(it DigestItem, now time.Time) string {
 func itemDetail(it DigestItem) string {
 	b := it.Bead
 	var parts []string
-	switch it.Section {
-	case SecNeedsYou:
-		switch {
-		case b.Status == StatusInProgress:
+	switch it.State.Kind {
+	case ThreadWaiting:
+		switch it.State.Waiting {
+		case WaitPrompt:
 			parts = append(parts, "agent stopped at a prompt")
-		case pendingCommand(b.Notes) != "":
-			parts = append(parts, "RUN: "+shortTitle(pendingCommand(b.Notes), 200))
+		case WaitCommand:
+			parts = append(parts, "RUN: "+shortTitle(it.State.Command, 200))
 		default:
-			parts = append(parts, lastNote(b.Notes, 240))
+			parts = append(parts, needsMeSummaryNote(b.Notes, 240))
 		}
-	case SecBlocked:
+	case ThreadBlocked:
 		if len(it.Blockers) > 0 {
 			parts = append(parts, "blocked by "+strings.Join(it.Blockers, ", "))
 		}
 		if b.Status == StatusBlocked {
 			parts = append(parts, lastNote(b.Notes, 200))
 		}
-	case SecInProgress:
+	case ThreadWorking, ThreadIdle, ThreadNoAgent, ThreadMerged:
 		if it.Agent != "" {
 			parts = append(parts, "agent "+it.Agent)
 		} else {
 			parts = append(parts, "no agent")
 		}
-		if b.HasLabel(LabelRollingOut) {
+		if it.State.RollingOut {
 			parts = append(parts, "rolling out")
 		}
 	}
@@ -557,6 +678,22 @@ func itemDetail(it DigestItem) string {
 
 func (d Digest) count(s Section) int { return len(d.Sections[s]) }
 
+func (d Digest) needsYouSplit() (active, parked []DigestItem, snoozed, dormant int) {
+	for _, it := range d.Sections[SecNeedsYou] {
+		if it.Parked {
+			parked = append(parked, it)
+			if it.parkedKind == parkedReasonSnoozed {
+				snoozed++
+			} else {
+				dormant++
+			}
+		} else {
+			active = append(active, it)
+		}
+	}
+	return active, parked, snoozed, dormant
+}
+
 func (d Digest) stale() int {
 	n := 0
 	for _, items := range d.Sections {
@@ -571,26 +708,42 @@ func (d Digest) stale() int {
 
 // headline is the digest in one line of counts.
 func (d Digest) headline() string {
+	active, parked, _, _ := d.needsYouSplit()
+	needPart := fmt.Sprintf("%d need you", len(active))
+	if len(parked) > 0 {
+		needPart = fmt.Sprintf("%d need you (%d parked)", len(active), len(parked))
+	}
 	parts := []string{
-		fmt.Sprintf("%d need you", d.count(SecNeedsYou)),
+		needPart,
 		fmt.Sprintf("%d waiting", d.count(SecWaiting)),
 		fmt.Sprintf("%d blocked", d.count(SecBlocked)),
 		fmt.Sprintf("%d in progress", d.count(SecInProgress)),
+		fmt.Sprintf("%d merged", d.count(SecMerged)),
+		fmt.Sprintf("%d rolling out", d.count(SecRollingOut)),
 		fmt.Sprintf("%d next", d.count(SecReady)),
 		fmt.Sprintf("%d backlog", d.count(SecBacklog)),
 	}
 	if n := d.stale(); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d stale", n))
 	}
+	if len(d.DistillPending) > 0 {
+		parts = append(parts, fmt.Sprintf("%d proposal(s)", len(d.DistillPending)))
+	}
 	return strings.Join(parts, " · ")
 }
 
 // quiet is the line that tells a quiet digest from a broken one: whether
-// anything needed TJ, and how much ran without them.
+// anything needed the operator, and how much ran without them.
 func (d Digest) quiet() string {
+	active, parked, _, _ := d.needsYouSplit()
 	s := "nothing needed you"
-	if n := d.count(SecNeedsYou); n > 0 {
-		s = fmt.Sprintf("%d need you", n)
+	switch {
+	case len(active) > 0 && len(parked) > 0:
+		s = fmt.Sprintf("%d need you (%d parked)", len(active), len(parked))
+	case len(active) > 0:
+		s = fmt.Sprintf("%d need you", len(active))
+	case len(parked) > 0:
+		s = fmt.Sprintf("nothing active needed you (%d parked)", len(parked))
 	}
 	if len(d.Auto) == 0 {
 		return s + "; no steps without you"
@@ -615,8 +768,48 @@ func renderDigest(d Digest) string {
 	for _, c := range d.Changes {
 		fmt.Fprintf(&s, "- %s\n", c)
 	}
-	for _, sec := range []Section{SecNeedsYou, SecWaiting, SecBlocked, SecInProgress, SecReady, SecBacklog} {
+	if len(d.DistillPending) > 0 {
+		fmt.Fprintf(&s, "\n## Pending distill proposals (%d)\n\n", len(d.DistillPending))
+		shown := d.DistillPending
+		if len(shown) > distillDigestTop {
+			shown = shown[:distillDigestTop]
+		}
+		for _, p := range shown {
+			line := fmt.Sprintf("- **%s** [%s · C%d · %dx] %s", p.ID, p.Kind, p.Class, p.Occurrences, shortTitle(p.Summary, 100))
+			if len(p.SourceBeads) > 0 {
+				line += " (" + strings.Join(p.SourceBeads, ", ") + ")"
+			}
+			s.WriteString(line + "\n")
+		}
+		if len(shown) < len(d.DistillPending) {
+			fmt.Fprintf(&s, "- _and %d more; `quartermaster distill list` for all of them_\n", len(d.DistillPending)-len(shown))
+		}
+	}
+	writeItem := func(it DigestItem) {
+		fmt.Fprintf(&s, "- %s\n", itemLine(it, d.At))
+		if detail := itemDetail(it); detail != "" {
+			fmt.Fprintf(&s, "  - %s\n", detail)
+		}
+	}
+	for _, sec := range []Section{SecNeedsYou, SecWaiting, SecMerged, SecRollingOut, SecBlocked, SecInProgress, SecReady, SecBacklog} {
 		items := d.Sections[sec]
+		if sec == SecNeedsYou {
+			active, parked, snoozed, dormant := d.needsYouSplit()
+			if len(parked) > 0 {
+				fmt.Fprintf(&s, "\n## Needs you — Active (%d)\n\n", len(active))
+				if len(active) == 0 {
+					s.WriteString("_None._\n")
+				}
+				for _, it := range active {
+					writeItem(it)
+				}
+				fmt.Fprintf(&s, "\n### Parked / Dormant (%s)\n\n", formatParkedBreakdown(snoozed, dormant))
+				for _, it := range parked {
+					writeItem(it)
+				}
+				continue
+			}
+		}
 		fmt.Fprintf(&s, "\n## %s (%d)\n\n", sec, len(items))
 		if len(items) == 0 {
 			s.WriteString("_None._\n")
@@ -627,10 +820,7 @@ func renderDigest(d Digest) string {
 			shown = shown[:backlogTop]
 		}
 		for _, it := range shown {
-			fmt.Fprintf(&s, "- %s\n", itemLine(it, d.At))
-			if detail := itemDetail(it); detail != "" {
-				fmt.Fprintf(&s, "  - %s\n", detail)
-			}
+			writeItem(it)
 		}
 		if len(shown) < len(items) {
 			fmt.Fprintf(&s, "- _and %d more; `bd list --status open` for all of them_\n", len(items)-len(shown))
@@ -639,8 +829,141 @@ func renderDigest(d Digest) string {
 	return s.String()
 }
 
+type digestSummaryJSON struct {
+	Total          int    `json:"total"`
+	Stale          int    `json:"stale"`
+	NeedsYou       int    `json:"needs_you"`
+	NeedsYouActive int    `json:"needs_you_active"`
+	NeedsYouParked int    `json:"needs_you_parked"`
+	Waiting        int    `json:"waiting"`
+	Merged         int    `json:"merged"`
+	RollingOut     int    `json:"rolling_out"`
+	Blocked        int    `json:"blocked"`
+	InProgress     int    `json:"in_progress"`
+	Ready          int    `json:"ready"`
+	Backlog        int    `json:"backlog"`
+	DistillPending int    `json:"distill_pending,omitempty"`
+	Headline       string `json:"headline"`
+	Quiet          string `json:"quiet"`
+}
+
+type digestItemJSON struct {
+	Bead         string     `json:"bead"`
+	Title        string     `json:"title"`
+	Status       string     `json:"status"`
+	Priority     int        `json:"priority"`
+	Assignee     string     `json:"assignee,omitempty"`
+	UpdatedAt    time.Time  `json:"updated_at,omitzero"`
+	Agent        string     `json:"agent,omitempty"`
+	Linear       string     `json:"linear,omitempty"`
+	Stale        bool       `json:"stale,omitempty"`
+	Parked       bool       `json:"parked,omitempty"`
+	ParkedReason string     `json:"parked_reason,omitempty"`
+	SnoozedUntil *time.Time `json:"snoozed_until,omitempty"`
+	Detail       string     `json:"detail,omitempty"`
+	Blockers     []string   `json:"blockers,omitempty"`
+	PR           *DigestPR  `json:"pr"`
+	OpenPRs      int        `json:"open_prs,omitempty"`
+}
+
+type digestJSON struct {
+	At               time.Time         `json:"at"`
+	Summary          digestSummaryJSON `json:"summary"`
+	Warnings         []string          `json:"warnings,omitempty"`
+	Changes          []string          `json:"changes"`
+	NeedsYou         []digestItemJSON  `json:"needs_you"`
+	NeedsYouParked   []digestItemJSON  `json:"needs_you_parked"`
+	Waiting          []digestItemJSON  `json:"waiting"`
+	Merged           []digestItemJSON  `json:"merged"`
+	RollingOut       []digestItemJSON  `json:"rolling_out"`
+	Blocked          []digestItemJSON  `json:"blocked"`
+	InProgress       []digestItemJSON  `json:"in_progress"`
+	Ready            []digestItemJSON  `json:"ready"`
+	Backlog          []digestItemJSON  `json:"backlog"`
+	DistillProposals []DistillProposal `json:"distill_proposals,omitempty"`
+}
+
+// renderDigestJSON encodes the digest sections as JSON, keyed by section name.
+func renderDigestJSON(d Digest) ([]byte, error) {
+	encodeItems := func(src []DigestItem) []digestItemJSON {
+		out := make([]digestItemJSON, 0, len(src))
+		for _, it := range src {
+			var snoozed *time.Time
+			if !it.SnoozedUntil.IsZero() {
+				u := it.SnoozedUntil
+				snoozed = &u
+			}
+			out = append(out, digestItemJSON{
+				Bead:         it.Bead.ID,
+				Title:        it.Bead.Title,
+				Status:       it.Bead.Status,
+				Priority:     it.Bead.Priority,
+				Assignee:     it.Bead.Assignee,
+				UpdatedAt:    it.Bead.UpdatedAt,
+				Agent:        it.Agent,
+				Linear:       it.Linear,
+				Stale:        it.Stale,
+				Parked:       it.Parked,
+				ParkedReason: it.ParkedReason,
+				SnoozedUntil: snoozed,
+				Detail:       itemDetail(it),
+				Blockers:     it.Blockers,
+				PR:           it.PR,
+				OpenPRs:      it.OpenPRs,
+			})
+		}
+		return out
+	}
+	items := func(sec Section) []digestItemJSON {
+		return encodeItems(d.Sections[sec])
+	}
+	activeNeeds, parkedNeeds, _, _ := d.needsYouSplit()
+	changes := d.Changes
+	if changes == nil {
+		changes = []string{}
+	}
+	doc := digestJSON{
+		At: d.At,
+		Summary: digestSummaryJSON{
+			Total:          d.Total,
+			Stale:          d.stale(),
+			NeedsYou:       d.count(SecNeedsYou),
+			NeedsYouActive: len(activeNeeds),
+			NeedsYouParked: len(parkedNeeds),
+			Waiting:        d.count(SecWaiting),
+			Merged:         d.count(SecMerged),
+			RollingOut:     d.count(SecRollingOut),
+			Blocked:        d.count(SecBlocked),
+			InProgress:     d.count(SecInProgress),
+			Ready:          d.count(SecReady),
+			Backlog:        d.count(SecBacklog),
+			DistillPending: len(d.DistillPending),
+			Headline:       d.headline(),
+			Quiet:          d.quiet(),
+		},
+		Warnings:         d.Warnings,
+		Changes:          changes,
+		NeedsYou:         encodeItems(activeNeeds),
+		NeedsYouParked:   encodeItems(parkedNeeds),
+		Waiting:          items(SecWaiting),
+		Merged:           items(SecMerged),
+		RollingOut:       items(SecRollingOut),
+		Blocked:          items(SecBlocked),
+		InProgress:       items(SecInProgress),
+		Ready:            items(SecReady),
+		Backlog:          items(SecBacklog),
+		DistillProposals: d.DistillPending,
+	}
+	b, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
 // summary is the notification: the counts as its title, then what changed
-// and the top of needs-you. top caps both lists.
+// and the top of active needs-you (with a summary count for parked items).
+// top caps both lists.
 func (d Digest) summary(top int) (string, string) {
 	title := "Beads: " + d.headline()
 	body := []string{d.quiet()}
@@ -651,7 +974,7 @@ func (d Digest) summary(top int) (string, string) {
 		}
 		body = append(body, c)
 	}
-	needs := d.Sections[SecNeedsYou]
+	needs, parked, _, _ := d.needsYouSplit()
 	if len(needs) > 0 {
 		body = append(body, "", "Needs you:")
 		for i, it := range needs {
@@ -666,13 +989,27 @@ func (d Digest) summary(top int) (string, string) {
 			body = append(body, line)
 		}
 	}
+	if len(parked) > 0 {
+		body = append(body, fmt.Sprintf("(%d parked / dormant)", len(parked)))
+	}
+	if len(d.DistillPending) > 0 {
+		body = append(body, "", fmt.Sprintf("Distill proposals (%d):", len(d.DistillPending)))
+		for i, p := range d.DistillPending {
+			if i == top {
+				body = append(body, fmt.Sprintf("…and %d more", len(d.DistillPending)-top))
+				break
+			}
+			body = append(body, fmt.Sprintf("%s [%s C%d %dx] %s", p.ID, p.Kind, p.Class, p.Occurrences, shortTitle(p.Summary, 70)))
+		}
+	}
 	return title, strings.Join(body, "\n")
 }
 
 // worthNotifying is whether a digest should interrupt: something changed or
-// something is waiting on the user.
+// an active (non-parked) thread is waiting on the user.
 func (d Digest) worthNotifying() bool {
-	return len(d.Changes) > 0 || d.count(SecNeedsYou) > 0
+	active, _, _, _ := d.needsYouSplit()
+	return len(d.Changes) > 0 || len(active) > 0
 }
 
 // DigestPRs looks up each PR's state, review decision and check rollup, keyed
@@ -718,7 +1055,7 @@ func (g GH) githubDigestPRs(urls []string) (map[string]DigestPR, int, error) {
 // parallel finish sooner for the same rate-limit points.
 const digestBatch = 20
 
-const digestPRFields = "number url state isDraft reviewDecision mergeable mergedAt commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
+const digestPRFields = "number url state isDraft reviewDecision mergeable mergedAt headRefOid mergeStateStatus commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }"
 
 func digestQuery(urls []string) (string, map[string]string) {
 	var q strings.Builder

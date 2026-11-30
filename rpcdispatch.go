@@ -16,7 +16,11 @@ import (
 // rpcLaunchArgs reuses model preflight, guard extension and ask configuration.
 // Native sessions get a private directory and their exact file on resume.
 func rpcLaunchArgs(cfg Config, id string) ([]string, error) {
-	args := cfg.agentArgs("pi", false)
+	return rpcLaunchArgsForRole(cfg, id, builtinRolePreset(roleImplementer))
+}
+
+func rpcLaunchArgsForRole(cfg Config, id string, role EffectiveRole) ([]string, error) {
+	args := cfg.workerArgs("pi", false, role)
 	for _, a := range args {
 		key, _, _ := strings.Cut(a, "=")
 		switch key {
@@ -24,7 +28,15 @@ func rpcLaunchArgs(cfg Config, id string) ([]string, error) {
 			return nil, fmt.Errorf("pi-rpc owns mode/session/control; remove %s from [agents.pi] args", key)
 		}
 	}
-	args, err := cfg.piLaunch(localHost, args, "worker", id)
+	var extraExt []string
+	if role.Name == roleAutoresearch {
+		extPath, _, err := cfg.resolveAutoresearchExtension()
+		if err != nil {
+			return nil, err
+		}
+		extraExt = append(extraExt, extPath)
+	}
+	args, err := cfg.piLaunchForRole(localHost, args, "worker", id, extraExt...)
 	if err != nil {
 		return nil, err
 	}
@@ -53,11 +65,43 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err != nil {
 		return "", err
 	}
+	role, err := cfg.resolveRoleForBead(b, o.Role)
+	if err != nil {
+		return "", err
+	}
+	if role.Agent != "" && role.Agent != "pi" && role.Agent != "auto" {
+		return "", fmt.Errorf("role %q sets agent %q, but pi-rpc requires pi", role.Name, role.Agent)
+	}
+	if role.Thinking != "" && !isValidPiThinkingLevel(role.Thinking) {
+		return "", fmt.Errorf("role %q: invalid pi thinking level %q (want %s)", role.Name, role.Thinking, strings.Join(piThinkingLevels, ", "))
+	}
 	if b.Status == StatusClosed {
 		return "", fmt.Errorf("%s is closed", id)
 	}
-	if _, ok := cfg.repoName(b); !ok {
-		return "", errors.New("unknown repository label")
+	if role.Worktree {
+		if _, ok := cfg.repoName(b); !ok {
+			return "", errors.New("unknown repository label")
+		}
+	}
+	var (
+		arExtPath  string
+		arExtSHA   string
+		arMaxIter  int
+		arSpendUSD string
+	)
+	if role.Name == roleAutoresearch {
+		if !role.Worktree {
+			return "", fmt.Errorf("role %q requires worktree = true", role.Name)
+		}
+		if arExtPath, arExtSHA, err = cfg.resolveAutoresearchExtension(); err != nil {
+			return "", err
+		}
+		if err = validateHarnessDirPreflight(o.HarnessDir); err != nil {
+			return "", err
+		}
+		if arMaxIter, err = cfg.resolveAutoresearchMaxIterations(o.MaxIterations, o.HarnessDir, ""); err != nil {
+			return "", err
+		}
 	}
 	host, err := cfg.hostFor(b, o.Host, o.Force)
 	if err != nil {
@@ -66,7 +110,12 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if host != localHost {
 		return "", errors.New("pi-rpc is local only")
 	}
-	auto, err := cfg.enforce(b, "dispatch", o.By)
+	var auto string
+	if role.Name == roleAutoresearch {
+		auto, arSpendUSD, err = cfg.enforceAutoresearchDispatch(b, o.SpendUSD, o.By)
+	} else {
+		auto, err = cfg.enforceDispatch(b, role, o.By)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -83,7 +132,11 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 			}
 		}
 	}
-	args, err := rpcLaunchArgs(cfg, id)
+	roleInstr, err := loadRoleInstructions(role)
+	if err != nil {
+		return "", err
+	}
+	args, err := rpcLaunchArgsForRole(cfg, id, role)
 	if err != nil {
 		return "", err
 	}
@@ -97,16 +150,50 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if rpcExists(id) {
 		return "", errors.New("RPC reservation already exists")
 	}
-	repo := cfg.repoFor(b)
-	branch := branchFor(cfg.BranchPrefix, b)
-	cwd := filepath.Join(rpcDir(id), "worktree")
-	cwd, err = filepath.Abs(cwd)
-	if err != nil {
-		return "", err
+	var (
+		branch  string
+		cwd     string
+		repoRef string
+	)
+	if role.Worktree {
+		repo := cfg.repoFor(b)
+		branch = branchFor(cfg.BranchPrefix, b)
+		cwd = filepath.Join(rpcDir(id), "worktree")
+		cwd, err = filepath.Abs(cwd)
+		if err != nil {
+			return "", err
+		}
+		out, err := exec.Command("git", "-C", repo, "worktree", "add", "-b", branch, cwd, cfg.BaseBranch).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("new isolated RPC worktree (existing branches are never adopted): %w: %s", err, out)
+		}
+	} else {
+		cwd, err = ensureRoleDir(id)
+		if err != nil {
+			return "", fmt.Errorf("role dir for %s: %w", id, err)
+		}
+		if rn, ok := cfg.repoName(b); ok {
+			if rn != "" {
+				repoRef = cfg.Repos[rn]
+			} else {
+				repoRef = cfg.Repo
+			}
+		}
 	}
-	out, err := exec.Command("git", "-C", repo, "worktree", "add", "-b", branch, cwd, cfg.BaseBranch).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("new isolated RPC worktree (existing branches are never adopted): %w: %s", err, out)
+	if role.Name == roleAutoresearch {
+		if _, _, err = prepareAutoresearchCampaign(cfg, AutoresearchPrepareOpts{
+			Bead:            id,
+			Workdir:         cwd,
+			HarnessDir:      o.HarnessDir,
+			BaseRef:         cfg.BaseBranch,
+			MaxIterations:   arMaxIter,
+			SpendUSD:        arSpendUSD,
+			ExtensionPath:   arExtPath,
+			ExtensionSHA256: arExtSHA,
+			FrozenPaths:     o.FrozenPaths,
+		}); err != nil {
+			return "", fmt.Errorf("prepare autoresearch manifest for %s: %w", id, err)
+		}
 	}
 	w := rpcWorker{Bead: id, Cwd: cwd, Branch: branch, Args: args}
 	if err = rpcSave(filepath.Join(rpcDir(id), "worker.json"), w); err != nil {
@@ -118,6 +205,21 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err = setHostLabel(bd, b, localHost); err != nil {
 		return "", err
 	}
+	if err = setRoleLabel(bd, b, role.Name); err != nil {
+		return "", err
+	}
+	if role.Name == roleAutoresearch {
+		if !b.HasLabel(autoresearchRunningLabel) {
+			if err = bd.SetLabel(id, autoresearchRunningLabel, true); err != nil {
+				return "", err
+			}
+		}
+		if cfg.Autoresearch.requireBenchLock() && !b.HasLabel(defaultBenchLockLabel) {
+			if err = bd.SetLabel(id, defaultBenchLockLabel, true); err != nil {
+				return "", err
+			}
+		}
+	}
 	if auto != "" {
 		_ = bd.Note(id, auto+" dispatched pi-rpc in "+cwd+" — native local supervisor; no Herdr pane")
 	}
@@ -125,16 +227,22 @@ func dispatchRPC(cfg Config, h Herdr, id string, o DispatchOpts) (string, error)
 	if err = rpcStart(id); err != nil {
 		return "", err
 	}
-	text := brief(b, branch, cwd, linearKey(b, cfg.LinearPrefixes), readInstructions())
+	text := briefForRoleWithForge(b, role, branch, cwd, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
 	text += "\nTransport: native pi RPC, no Herdr pane. Do not run herdr commands. Inspect with quartermaster rpc status/output/events; use quartermaster tell for follow-ups.\n"
 	reqID := "brief-" + rpcID()
 	if _, err = rpcClient(id, rpcRequest{Op: "prompt", ID: reqID, Text: text}); err != nil {
 		return "", fmt.Errorf("worker started; brief request %s may have been delivered: %w", reqID, err)
 	}
+	if !role.Worktree {
+		return fmt.Sprintf("started pi-rpc on %s (role %s, dir %s); request %s", id, role.Name, cwd, reqID), nil
+	}
 	return fmt.Sprintf("started pi-rpc on %s (branch %s, worktree %s); request %s", id, branch, cwd, reqID), nil
 }
 
 func rpcStart(id string) error {
+	if err := rpcCleanupBarrier(id); err != nil {
+		return err
+	}
 	// A live supervisor is a reconnection, not a launch or another prompt.
 	if r, err := rpcClient(id, rpcRequest{Op: "status"}); err == nil && r.Status != nil {
 		return nil
@@ -192,6 +300,9 @@ func rpcResume(cfg Config, id, by string) (string, error) {
 	if b.Status == StatusClosed {
 		return "", errors.New("bead is closed")
 	}
+	if err = rpcCleanupBarrier(id); err != nil {
+		return "", err
+	}
 	auto, err := cfg.enforce(b, "resume", by)
 	if err != nil {
 		return "", err
@@ -232,7 +343,7 @@ func rpcAssistantText(raw []byte) string {
 // switching, arbitrary shell execution, or approval responses.
 func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 	if len(pos) < 2 {
-		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|cancel|stop|stop-graceful|resume <bead> [cursor|request-id] [text]")
+		return errors.New("usage: quartermaster rpc view|inspect|history|feed|status|output|events|receipt|tell|steer|fork|fork-status|cancel|stop|stop-graceful|resume|retain|cleanup <bead> [arguments]")
 	}
 	op, id := pos[0], pos[1]
 	if !rpcIDRE.MatchString(id) {
@@ -276,6 +387,8 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			fmt.Fprintln(out, msg)
 		}
 		return err
+	case "fork", "fork-status":
+		return rpcForkCmd(cfg, pos, by, out)
 	case "serve":
 		return rpcServe(cfg, id)
 	case "resume":
@@ -296,6 +409,11 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 		}
 		// Only authoritative completed assistant messages, not duplicate deltas.
 		err = readRPCLog(f, func(raw []byte) error {
+			var gap rpcLogGap
+			if json.Unmarshal(raw, &gap) == nil && gap.Type == rpcRetentionGap {
+				_, err := fmt.Fprintf(out, "[GAP: retention removed %d records (%d bytes); saved session and receipts retained]\n", gap.Records, gap.Bytes)
+				return err
+			}
 			_, err := io.WriteString(out, rpcAssistantText(raw))
 			return err
 		})
@@ -324,11 +442,17 @@ func rpcCmd(cfg Config, pos []string, by string, out io.Writer) error {
 			return err
 		}
 		return json.NewEncoder(out).Encode(r)
-	case "tell":
+	case "tell", "steer":
 		if len(pos) != 4 {
-			return errors.New("usage: quartermaster rpc tell <bead> <request-id> <text>")
+			return errors.New("usage: quartermaster rpc tell|steer <bead> <request-id> <text>")
 		}
-		r, err := rpcClient(id, rpcRequest{Op: "prompt", ID: pos[2], Text: pos[3]})
+		var r rpcReply
+		var err error
+		if op == "steer" {
+			r, err = rpcSteerCmd(cfg, id, pos[2], pos[3], by)
+		} else {
+			r, err = rpcClient(id, rpcRequest{Op: "prompt", ID: pos[2], Text: pos[3]})
+		}
 		if err != nil {
 			return err
 		}

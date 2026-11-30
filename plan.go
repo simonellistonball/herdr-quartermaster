@@ -22,7 +22,7 @@ import (
 // Execution plans (docs/design/execution-plan.md): a plan is a list of typed
 // operations a worker proposes, checked against the dial before anything
 // runs. This file is the IR, its digest and the check; the executor that runs
-// approved plans comes later. Approval, by the dial or by TJ, binds to the
+// approved plans comes later. Approval, by the dial or by the operator, binds to the
 // plan's digest and expires, so a new head or a new preview needs a new one.
 
 // A Plan is what a worker proposes and quartermaster checks and approves.
@@ -228,15 +228,18 @@ func (c Config) opClass(b Bead, s Step) (int, string) {
 		}
 		// The selectors the step carries (AWS_PROFILE, KUBECONFIG, ...) choose
 		// what it reaches too, so a production pattern matching one of them
-		// makes it production.
+		// makes it production. Selectors can only raise the class to
+		// production, never lower a non-dev target to dev.
 		var env map[string]string
 		_ = json.Unmarshal([]byte(s.Args["env"]), &env)
 		maps.DeleteFunc(env, func(k, _ string) bool { return !slices.Contains(iacEnv, k) })
-		where := stack
+		pc.classify(c.Autonomy, stack)
 		for _, k := range sortedKeys(env) {
-			where += "/" + env[k]
+			if matchesTarget(env[k], c.Autonomy.Prod) {
+				pc.classify(c.Autonomy, env[k])
+				break
+			}
 		}
-		pc.classify(c.Autonomy, where)
 		pc.Target = stack
 		why := "apply on " + targetWord(pc) + ", preview " + counts(pc)
 		if len(env) > 0 {
@@ -249,7 +252,7 @@ func (c Config) opClass(b Bead, s Step) (int, string) {
 			}(), ", ") + ")"
 		}
 		if len(pc.Problems) > 0 {
-			// gate gives a plan with problems no class: it stops for TJ.
+			// gate gives a plan with problems no class: it stops for the operator.
 			return 9, why + "; " + strings.Join(pc.Problems, "; ")
 		}
 		if e == "" {
@@ -289,7 +292,7 @@ type planEvent struct {
 	Pass  bool      `json:"pass,omitempty"`
 	// Why is what failed a check, or why a plan ended as it did.
 	Why     string    `json:"why,omitempty"`
-	By      string    `json:"by,omitempty"` // dial or TJ
+	By      string    `json:"by,omitempty"` // dial or operator
 	Expires time.Time `json:"expires,omitzero"`
 	// Step (1-based) and Attempt are an intent's or an outcome's.
 	Step    int `json:"step,omitempty"`
@@ -309,7 +312,7 @@ const (
 	// the latest rerun are the run's.
 	planRerun = "rerun"
 	// The ends. done and failed are final; a plan stopped at needs_me or
-	// expired continues with plan resume once TJ approves it.
+	// expired continues with plan resume once the operator approves it.
 	planDone    = "done"
 	planFailed  = "failed"
 	planNeedsMe = "needs_me"
@@ -426,12 +429,12 @@ func liveApproval(events []planEvent, now time.Time) (planEvent, bool) {
 	return planEvent{}, false
 }
 
-const planUsage = "usage: quartermaster plan check <file|-> | approve <digest> --by TJ [--for D] | status <digest> | run <file|-> | resume <digest>"
+const planUsage = "usage: quartermaster plan check <file|-> | approve <digest> --by <operator> [--for D] | status <digest> | run <file|-> | resume <digest>"
 
 // planCmd is `quartermaster plan`. check classifies a plan, stores it under
 // its digest and approves it by the dial when its class is at most the
 // bead's level and the budgets allow; otherwise it exits nonzero, naming the
-// digest TJ approves. approve is TJ's. status shows a plan and its approval.
+// digest the operator approves. approve is for the operator. status shows a plan and its approval.
 func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by string, ttl time.Duration, stdin io.Reader, w io.Writer) error {
 	if len(pos) != 2 {
 		return errors.New(planUsage)
@@ -452,25 +455,11 @@ func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by strin
 		}
 		return checkPlanFor(cfg, show, p, now, w)
 	case "approve":
-		if by != "TJ" {
-			return fmt.Errorf("%w: plan approve is TJ's (--by TJ); the dial approves with plan check", errNotAutonomous)
+		out, err := approvePlan(cfg, show, pos[1], by, ttl, "", now)
+		if out != "" {
+			fmt.Fprint(w, out)
 		}
-		p, digest, err := loadPlan(pos[1])
-		if err != nil {
-			return err
-		}
-		class, _ := classifyPlan(cfg, show, p)
-		e := planEvent{At: now, Kind: planApproved, Class: class, Level: -1, Pass: true, By: "TJ", Expires: now.Add(ttl)}
-		if err := appendPlanEvent(digest, e); err != nil {
-			return err
-		}
-		fmt.Fprintf(w, "plan %s (%s, class %d) approved by TJ until %s\n", short(digest), p.Bead, class, e.Expires.Format("15:04"))
-		if events, _ := readPlanEvents(digest); unfinished(events) || slices.ContainsFunc(events, func(e planEvent) bool { return e.Kind == planNeedsMe || e.Kind == planExpired }) {
-			if s := planRunState(events, digest); !strings.HasPrefix(s, "done") && !strings.HasPrefix(s, "failed") {
-				fmt.Fprintf(w, "its run stopped; continue it: quartermaster plan resume %s\n", digest)
-			}
-		}
-		return appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: p.Bead, Class: class, Action: "plan", Pass: true, Text: "plan " + short(digest) + " approved by TJ"})
+		return err
 	case "run":
 		data, err := readPlanArg(pos[1], stdin)
 		if err != nil {
@@ -493,10 +482,56 @@ func planCmd(cfg Config, show func(string) (Bead, error), pos []string, by strin
 			return err
 		}
 		fmt.Fprint(w, renderPlan(cfg, b, p, digest))
-		fmt.Fprintln(w, planState(events, digest, now))
+		fmt.Fprintln(w, planStateFor(cfg, events, digest, now))
 		return nil
 	}
 	return errors.New(planUsage)
+}
+
+// approvePlan records the operator's approval of a checked execution plan under digest
+// (or a unique prefix of 8+), appending the approved event and journaling the
+// decision. via, when set (for example "tap (device iphone181)"), records the
+// approval transport and device identity in both the event evidence and the
+// journal.
+func approvePlan(cfg Config, show func(string) (Bead, error), ref, by string, ttl time.Duration, via string, now time.Time) (string, error) {
+	if !cfg.isOperator(by) {
+		op := cfg.operatorName()
+		return "", fmt.Errorf("%w: plan approve is for the operator (--by %s); the dial approves with plan check", errNotAutonomous, op)
+	}
+	if ttl <= 0 {
+		ttl = approvalTTL
+	}
+	p, digest, err := loadPlan(ref)
+	if err != nil {
+		return "", err
+	}
+	class, _ := classifyPlan(cfg, show, p)
+	e := planEvent{At: now, Kind: planApproved, Class: class, Level: -1, Pass: true, By: by, Expires: now.Add(ttl)}
+	if via != "" {
+		e.Evidence = "via " + via
+	}
+	if err := appendPlanEvent(digest, e); err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "plan %s (%s, class %d) approved by %s", short(digest), p.Bead, class, by)
+	if via != "" {
+		fmt.Fprintf(&sb, " via %s", via)
+	}
+	fmt.Fprintf(&sb, " until %s\n", e.Expires.Format("15:04"))
+	if events, _ := readPlanEvents(digest); unfinished(events) || slices.ContainsFunc(events, func(e planEvent) bool { return e.Kind == planNeedsMe || e.Kind == planExpired }) {
+		if s := planRunStateFor(cfg, events, digest); !strings.HasPrefix(s, "done") && !strings.HasPrefix(s, "failed") {
+			fmt.Fprintf(&sb, "its run stopped; continue it: quartermaster plan resume %s\n", digest)
+		}
+	}
+	text := "plan " + short(digest) + " approved by " + by
+	if via != "" {
+		text += " via " + via
+	}
+	if err := appendJournal(journalRecord{At: now, Kind: journalCheck, Bead: p.Bead, Class: class, Action: "plan", Pass: true, Text: text}); err != nil {
+		return sb.String(), err
+	}
+	return sb.String(), nil
 }
 
 func readPlanArg(arg string, stdin io.Reader) ([]byte, error) {
@@ -573,7 +608,8 @@ func checkPlanFor(cfg Config, show func(string) (Bead, error), p Plan, now time.
 		if failedRun(append(recs, rec), b.ID) && lvl > breakerCap {
 			fail = errors.Join(fail, tripBreaker(b.ID, fmt.Sprintf("%d failed checks in a row", breakerRun), now))
 		}
-		fmt.Fprintf(w, "waiting for TJ: quartermaster plan approve %s --by TJ\n", digest)
+		op := cfg.operatorName()
+		fmt.Fprintf(w, "waiting for %s: quartermaster plan approve %s --by %s\n", op, digest, op)
 		return fail
 	}
 	fmt.Fprintf(w, "approved by the dial (level %d) until %s; advisory\n", lvl, now.Add(approvalTTL).Format("15:04"))
@@ -605,18 +641,23 @@ func renderPlan(cfg Config, b Bead, p Plan, digest string) string {
 // planState is where a plan stands at now: how its run ended or where it
 // is, else where its approval stands.
 func planState(events []planEvent, digest string, now time.Time) string {
-	if s := planRunState(events, digest); s != "" {
+	return planStateFor(Config{}, events, digest, now)
+}
+
+func planStateFor(cfg Config, events []planEvent, digest string, now time.Time) string {
+	if s := planRunStateFor(cfg, events, digest); s != "" {
 		return s
 	}
 	if a, ok := liveApproval(events, now); ok {
 		return fmt.Sprintf("approved by %s until %s", a.By, a.Expires.Format("15:04"))
 	}
+	op := cfg.operatorName()
 	for _, e := range slices.Backward(events) {
 		switch e.Kind {
 		case planApproved:
-			return fmt.Sprintf("expired: approved by %s until %s; check it again, or quartermaster plan approve %s --by TJ", e.By, e.Expires.Format("15:04"), digest)
+			return fmt.Sprintf("expired: approved by %s until %s; check it again, or quartermaster plan approve %s --by %s", e.By, e.Expires.Format("15:04"), digest, op)
 		case planChecked:
-			return fmt.Sprintf("waiting for TJ (%s): quartermaster plan approve %s --by TJ", e.Why, digest)
+			return fmt.Sprintf("waiting for %s (%s): quartermaster plan approve %s --by %s", op, e.Why, digest, op)
 		}
 	}
 	return "not checked: quartermaster plan check <file>"

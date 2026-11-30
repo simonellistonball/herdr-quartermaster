@@ -28,7 +28,7 @@ import (
 // fsynced event log: an intent before it, an outcome after. A crash between
 // the two leaves an intent with no outcome, and resume settles it: probe
 // whether the effect happened, recheck the preconditions, retry only an op
-// that is retry-safe, and otherwise stop for TJ. That is at-least-once with a
+// that is retry-safe, and otherwise stop for the operator. That is at-least-once with a
 // probe, not exactly-once.
 //
 // It runs as `quartermaster executor run` under a systemd user unit and
@@ -172,18 +172,23 @@ func unfinished(events []planEvent) bool {
 
 // planRunState is how a plan's run stands, "" if it never ran.
 func planRunState(events []planEvent, digest string) string {
+	return planRunStateFor(Config{}, events, digest)
+}
+
+func planRunStateFor(cfg Config, events []planEvent, digest string) string {
 	e, ok := lastRun(events)
 	if !ok {
 		return ""
 	}
-	again := fmt.Sprintf("quartermaster plan approve %s --by TJ, then quartermaster plan resume %s", digest, digest)
+	op := cfg.operatorName()
+	again := fmt.Sprintf("quartermaster plan approve %s --by %s, then quartermaster plan resume %s", digest, op, digest)
 	switch e.Kind {
 	case planDone:
 		return "done " + e.At.Format("15:04")
 	case planFailed:
 		return "failed: " + e.Why
 	case planNeedsMe:
-		return "stopped for TJ: " + e.Why + "; " + again
+		return "stopped for " + op + ": " + e.Why + "; " + again
 	case planExpired:
 		return "expired: " + e.Why + "; " + again
 	case planIntent:
@@ -216,7 +221,7 @@ func (x *executor) record(digest string, p Plan, e planEvent) error {
 	return errors.Join(err, appendJournal(rec))
 }
 
-// end records how a plan ended or stopped and, when it stopped for TJ, puts
+// end records how a plan ended or stopped and, when it stopped for the operator, puts
 // the bead to needs_me with the question.
 func (x *executor) end(digest string, p Plan, class int, kind, why string) (string, error) {
 	err := x.record(digest, p, planEvent{Kind: kind, Class: class, Why: why})
@@ -224,7 +229,8 @@ func (x *executor) end(digest string, p Plan, class int, kind, why string) (stri
 		x.cleanupPlan(p)
 	}
 	if kind == planNeedsMe || kind == planExpired {
-		note := fmt.Sprintf("EXEC: plan %s stopped: %s. To go on: quartermaster plan approve %s --by TJ, then quartermaster plan resume %s\nCLASS: %d — plan %s", short(digest), why, digest, digest, class, short(digest))
+		op := x.cfg.operatorName()
+		note := fmt.Sprintf("EXEC: plan %s stopped: %s. To go on: quartermaster plan approve %s --by %s, then quartermaster plan resume %s\nCLASS: %d — plan %s", short(digest), why, digest, op, digest, class, short(digest))
 		if nerr := x.needsMe(p.Bead, note); nerr != nil {
 			err = errors.Join(err, fmt.Errorf("needs_me on %s: %w", p.Bead, nerr))
 		}
@@ -235,7 +241,7 @@ func (x *executor) end(digest string, p Plan, class int, kind, why string) (stri
 
 // recheck is what stops plan p before its next step, "" if nothing does: a
 // closed bead; no live approval; and for the dial's approval, a level now
-// below the plan's class or a spent budget. TJ's approval stands above the
+// below the plan's class or a spent budget. The operator's approval stands above the
 // level until it expires.
 func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) {
 	now := x.now()
@@ -254,7 +260,7 @@ func (x *executor) recheck(p Plan, digest string, class int) (kind, why string) 
 	if !ok {
 		return planExpired, "no live approval"
 	}
-	if a.By == "TJ" {
+	if x.cfg.isOperator(a.By) {
 		return "", ""
 	}
 	if lvl, capped := x.cfg.beadLevel(b, autonomyStopped()); class > lvl {
@@ -372,6 +378,30 @@ func (x *executor) runStep(ctx context.Context, digest string, p Plan, class, n 
 		}
 		if kind, why := x.recheck(p, digest, class); kind != "" {
 			return x.end(digest, p, class, kind, fmt.Sprintf("before step %d: %s", n, why))
+		}
+		if m, ok := r.(mergeRunner); ok {
+			m.policy = func(pr PR) MergePolicy {
+				b, err := x.show(p.Bead)
+				if err != nil {
+					return MergePolicy{Reason: "task unavailable: " + err.Error()}
+				}
+				// recheck above established live digest authorization. Recheck
+				// again at the mutation boundary, independently of GitHub.
+				kind, why := x.recheck(p, digest, class)
+				if kind != "" {
+					return MergePolicy{Reason: why}
+				}
+				events, err := readPlanEvents(digest)
+				if err != nil {
+					return MergePolicy{Reason: "approval evidence unavailable"}
+				}
+				approval, ok := liveApproval(events, x.now())
+				if !ok {
+					return MergePolicy{Reason: "no live approval"}
+				}
+				return mergePlanPolicy(x.cfg, b, pr, approval)
+			}
+			r = m
 		}
 		if err := r.pre(ctx, s); err != nil {
 			if errors.Is(err, errStale) || errors.Is(err, errUnmet) {
@@ -828,59 +858,87 @@ func executorCmd(cfg Config, sub string, w io.Writer) error {
 	return err
 }
 
-// executorInstall writes the executor's user unit and drop-in into dir and
-// starts it.
+// executorInstall writes the executor's background service (systemd user unit
+// on Linux, LaunchAgent plist on macOS) into dir and starts it.
 func executorInstall(cfg Config, dir string, lookPath func(string) (string, error), systemctl func(args ...string) error) ([]string, error) {
-	if err := installedBinary(); err != nil {
-		return nil, err
-	}
-	b, err := executorUnits.ReadFile("systemd/" + executorService)
-	if err != nil {
-		return nil, err
-	}
-	var lines []string
-	if err := writeAtomic(filepath.Join(dir, executorService), b); err != nil {
-		return nil, err
-	}
-	lines = append(lines, "wrote "+filepath.Join(dir, executorService))
-	dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
-	if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", cfg.BeadsDir, executorSearchPath(lookPath)))); err != nil {
-		return lines, err
-	}
-	lines = append(lines, "wrote "+dropIn)
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", executorService}, {"restart", executorService}} {
-		if err := systemctl(args...); err != nil {
+	return executorInstallOn(defaultPlatform, cfg, dir, lookPath, systemctl)
+}
+
+func executorInstallOn(p platformEnv, cfg Config, dir string, lookPath func(string) (string, error), serviceCtl func(args ...string) error) ([]string, error) {
+	p = p.withDefaults()
+	switch p.goos {
+	case "linux":
+		if _, err := installedBinaryOn(p); err != nil {
+			return nil, err
+		}
+		b, err := executorUnits.ReadFile("systemd/" + executorService)
+		if err != nil {
+			return nil, err
+		}
+		var lines []string
+		if err := writeAtomic(filepath.Join(dir, executorService), b); err != nil {
+			return nil, err
+		}
+		lines = append(lines, "wrote "+filepath.Join(dir, executorService))
+		dropIn := filepath.Join(dir, executorService+".d", toolName+".conf")
+		if err := writeAtomic(dropIn, []byte(unitDropIn("executor install", cfg.BeadsDir, executorSearchPathOn(p, lookPath)))); err != nil {
 			return lines, err
 		}
-		lines = append(lines, "systemctl --user "+strings.Join(args, " "))
+		lines = append(lines, "wrote "+dropIn)
+		for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", executorService}, {"restart", executorService}} {
+			if err := serviceCtl(args...); err != nil {
+				return lines, err
+			}
+			lines = append(lines, "systemctl --user "+strings.Join(args, " "))
+		}
+		return lines, nil
+	case "darwin":
+		return p.installLaunchAgent(launchdExecutorTmpl, launchdExecutorLabel, cfg, dir, executorSearchPathOn(p, lookPath), "quartermaster-executor.log", serviceCtl)
+	default:
+		return nil, fmt.Errorf("executor install: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
-	return lines, nil
 }
 
 // executorSearchPath is the digest's PATH plus the directories of the tools
 // the executor runs for applies, never the shims.
 func executorSearchPath(lookPath func(string) (string, error)) []string {
+	return executorSearchPathOn(defaultPlatform, lookPath)
+}
+
+func executorSearchPathOn(p platformEnv, lookPath func(string) (string, error)) []string {
 	var dirs []string
 	for _, tool := range []string{"pulumi", "tofu"} {
-		if p, err := lookPath(tool); err == nil && !isShim(p) && filepath.Dir(p) != shimDir() {
-			dirs = append(dirs, filepath.Dir(p))
+		if bin, err := lookPath(tool); err == nil && !isShim(bin) && filepath.Dir(bin) != shimDir() {
+			dirs = append(dirs, filepath.Dir(bin))
 		}
 	}
-	return dedupe(append(dirs, digestSearchPath(lookPath, miseShims())...))
+	return dedupe(append(dirs, digestSearchPathOn(p, lookPath, miseShimsOn(p))...))
 }
 
 func executorUninstall(dir string, systemctl func(args ...string) error) ([]string, error) {
-	var lines []string
-	if err := systemctl("disable", "--now", executorService); err == nil {
-		lines = append(lines, "systemctl --user disable --now "+executorService)
-	}
-	for _, p := range []string{filepath.Join(dir, executorService+".d", toolName+".conf"), filepath.Join(dir, executorService)} {
-		if err := os.Remove(p); err == nil {
-			lines = append(lines, "removed "+p)
-		} else if !os.IsNotExist(err) {
-			return lines, err
+	return executorUninstallOn(defaultPlatform, dir, systemctl)
+}
+
+func executorUninstallOn(p platformEnv, dir string, serviceCtl func(args ...string) error) ([]string, error) {
+	p = p.withDefaults()
+	switch p.goos {
+	case "linux":
+		var lines []string
+		if err := serviceCtl("disable", "--now", executorService); err == nil {
+			lines = append(lines, "systemctl --user disable --now "+executorService)
 		}
+		for _, path := range []string{filepath.Join(dir, executorService+".d", toolName+".conf"), filepath.Join(dir, executorService)} {
+			if err := os.Remove(path); err == nil {
+				lines = append(lines, "removed "+path)
+			} else if !os.IsNotExist(err) {
+				return lines, err
+			}
+		}
+		_ = os.Remove(filepath.Join(dir, executorService+".d"))
+		return lines, serviceCtl("daemon-reload")
+	case "darwin":
+		return p.uninstallLaunchAgent(launchdExecutorLabel, dir, serviceCtl)
+	default:
+		return nil, fmt.Errorf("executor uninstall: unsupported OS %q (supported: linux, darwin)", p.goos)
 	}
-	_ = os.Remove(filepath.Join(dir, executorService+".d"))
-	return lines, systemctl("daemon-reload")
 }

@@ -30,7 +30,7 @@ func (h Herdr) Park(a Agent) error {
 }
 
 // parkRank orders park candidates: 0 dead (status unknown), 1 done or idle,
-// 2 waiting on SEB; -1 never parked (working, blocked at a prompt).
+// 2 waiting on the operator; -1 never parked (working, blocked at a prompt).
 func parkRank(a Agent) int {
 	switch a.Status {
 	case "unknown":

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -40,6 +41,7 @@ func fixturePRs() map[string]DigestPR {
 
 func fixtureInputs(t *testing.T) digestInputs {
 	return digestInputs{
+		cfg:  Config{Tracker: trackerLinear},
 		open: fixtureBeads(t),
 		agents: map[string]Agent{
 			"app-answered": {Name: "app-answered", Status: "working"},
@@ -81,10 +83,10 @@ func TestDigestSections(t *testing.T) {
 		"app-run":      SecNeedsYou,
 		"app-prompt":   SecNeedsYou,   // in progress, but its agent is waiting at a prompt
 		"app-answered": SecInProgress, // needs_me, but answered: its agent is working again
-		"app-review":   SecWaiting,    // an open PR beside a merged one
+		"app-review":   SecInProgress, // the PR is open, but the agent is missing
 		"app-held":     SecBlocked,    // blocked status outranks its open PR
 		"app-dep":      SecBlocked,    // marked next, but an open bead blocks it
-		"app-wip":      SecInProgress, // its blocker is closed and parent-child never blocks
+		"app-wip":      SecRollingOut, // merged, rolling out; its blocker is closed
 		"app-next":     SecReady,
 		"app-epic":     SecBacklog,
 		"app-later":    SecBacklog,
@@ -144,7 +146,7 @@ func TestDigestDetailLines(t *testing.T) {
 		"app-ask":    "QUESTION: one region first, or all at once? · acme/app#10 merged",
 		"app-run":    "RUN: aws sso login --profile admin · acme/app#6 · conflicts · no checks · no review required",
 		"app-prompt": "agent stopped at a prompt",
-		"app-review": "acme/app#2 · checks green · review required",
+		"app-review": "no agent · acme/app#2 · checks green · review required",
 		"app-held":   "BLOCKED until 2026-10-01 (soak). · acme/app#3 · checks running · approved",
 		"app-dep":    "blocked by app-review (in_progress)",
 		"app-wip":    "agent idle · rolling out · acme/app#4 merged",
@@ -292,7 +294,7 @@ func TestRenderDigestAndSummary(t *testing.T) {
 	out := renderDigest(d)
 	for _, want := range []string{
 		"# Beads digest: 2026-09-24 12:00 UTC",
-		"3 need you · 1 waiting · 2 blocked · 2 in progress · 1 next · 9 backlog · 3 stale (18 open)",
+		"3 need you · 0 waiting · 2 blocked · 2 in progress · 0 merged · 1 rolling out · 1 next · 9 backlog · 3 stale (18 open)",
 		"## Changed since the last digest (0)\n\n_Nothing._",
 		"## Needs you (3)\n\n- **app-ask** P1 Pick a rollout order · @claude · STALE since 6h ago\n  - QUESTION:",
 		"## Backlog (9)",
@@ -385,8 +387,9 @@ func TestDigestInstall(t *testing.T) {
 		return "", errors.New("not found")
 	}
 	cfg := Config{BeadsDir: "/home/me/src/app/.beads"}
+	linux := platformEnv{goos: "linux"}
 
-	if _, err := digestInstall(cfg, dir, lookPath, systemctl); err == nil {
+	if _, err := digestInstallOn(linux, cfg, dir, lookPath, systemctl); err == nil {
 		t.Fatal("install without the ~/.local/bin link should fail")
 	}
 	bin := filepath.Join(home, ".local", "bin", toolName)
@@ -396,7 +399,7 @@ func TestDigestInstall(t *testing.T) {
 	if err := os.WriteFile(bin, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := digestInstall(cfg, dir, lookPath, systemctl); err != nil {
+	if _, err := digestInstallOn(linux, cfg, dir, lookPath, systemctl); err != nil {
 		t.Fatal(err)
 	}
 	svc, _ := os.ReadFile(filepath.Join(dir, digestService))
@@ -418,7 +421,7 @@ func TestDigestInstall(t *testing.T) {
 	if err := os.MkdirAll(shims, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := digestSearchPath(lookPath, shims); !slices.Equal(got, []string{"/opt/mise/bd", shims, "/usr/local/bin", "/usr/bin", "/bin"}) {
+	if got := digestSearchPathOn(linux, lookPath, shims); !slices.Equal(got, []string{"/opt/mise/bd", shims, "/usr/local/bin", "/usr/bin", "/bin"}) {
 		t.Errorf("search path with shims = %v", got)
 	}
 	if want := []string{"daemon-reload", "enable --now " + digestTimer}; !slices.Equal(ran, want) {
@@ -426,7 +429,7 @@ func TestDigestInstall(t *testing.T) {
 	}
 
 	ran = nil
-	if _, err := digestUninstall(dir, systemctl); err != nil {
+	if _, err := digestUninstallOn(linux, dir, systemctl); err != nil {
 		t.Fatal(err)
 	}
 	if left, _ := os.ReadDir(dir); len(left) != 0 {
@@ -443,5 +446,242 @@ func TestSystemdQuote(t *testing.T) {
 	}
 	if got := systemdQuote(`BEADS_DIR=/my dir/"x"`); got != `"BEADS_DIR=/my dir/\"x\""` {
 		t.Errorf("got %s", got)
+	}
+}
+
+func TestRenderDigestJSON(t *testing.T) {
+	in := fixtureInputs(t)
+	for i := range 7 {
+		in.open = append(in.open, Bead{ID: "app-b" + string(rune('a'+i)), Title: "Backlog item", Status: StatusOpen, Priority: 4})
+	}
+	d, _ := buildDigest(in, digestState{}, nil, t0)
+	d.Warnings = []string{"GitHub: rate limited"}
+
+	raw, err := renderDigestJSON(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		At      time.Time `json:"at"`
+		Summary struct {
+			Total      int    `json:"total"`
+			Stale      int    `json:"stale"`
+			NeedsYou   int    `json:"needs_you"`
+			Waiting    int    `json:"waiting"`
+			Merged     int    `json:"merged"`
+			RollingOut int    `json:"rolling_out"`
+			Blocked    int    `json:"blocked"`
+			InProgress int    `json:"in_progress"`
+			Ready      int    `json:"ready"`
+			Backlog    int    `json:"backlog"`
+			Headline   string `json:"headline"`
+			Quiet      string `json:"quiet"`
+		} `json:"summary"`
+		Warnings   []string         `json:"warnings"`
+		Changes    []string         `json:"changes"`
+		NeedsYou   []digestItemJSON `json:"needs_you"`
+		Waiting    []digestItemJSON `json:"waiting"`
+		Merged     []digestItemJSON `json:"merged"`
+		RollingOut []digestItemJSON `json:"rolling_out"`
+		Blocked    []digestItemJSON `json:"blocked"`
+		InProgress []digestItemJSON `json:"in_progress"`
+		Ready      []digestItemJSON `json:"ready"`
+		Backlog    []digestItemJSON `json:"backlog"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("invalid digest JSON: %v\n%s", err, raw)
+	}
+	if !got.At.Equal(t0) {
+		t.Errorf("at = %v, want %v", got.At, t0)
+	}
+	if got.Summary.Total != 18 || got.Summary.Stale != 3 || got.Summary.NeedsYou != 3 || got.Summary.Backlog != 9 || got.Summary.RollingOut != 1 {
+		t.Errorf("summary = %+v", got.Summary)
+	}
+	if got.Summary.Headline != d.headline() || got.Summary.Quiet != d.quiet() {
+		t.Errorf("headline/quiet mismatch: %+v", got.Summary)
+	}
+	if !slices.Equal(got.Warnings, []string{"GitHub: rate limited"}) {
+		t.Errorf("warnings = %v", got.Warnings)
+	}
+	if got.Changes == nil || len(got.Changes) != 0 {
+		t.Errorf("changes = %#v, want empty non-nil slice", got.Changes)
+	}
+	if got.Waiting == nil || len(got.Waiting) != 0 || got.Merged == nil || len(got.Merged) != 0 {
+		t.Errorf("empty sections should decode as [] not null: waiting=%#v merged=%#v", got.Waiting, got.Merged)
+	}
+	if len(got.NeedsYou) != 3 || got.NeedsYou[0].Bead != "app-ask" || !got.NeedsYou[0].Stale || got.NeedsYou[0].PR == nil || got.NeedsYou[0].PR.Number != 10 {
+		t.Errorf("needs_you = %+v", got.NeedsYou)
+	}
+	if len(got.Backlog) != 9 {
+		t.Errorf("backlog len = %d, want all 9 items", len(got.Backlog))
+	}
+	if len(got.Ready) != 1 || got.Ready[0].Bead != "app-next" || got.Ready[0].PR != nil {
+		t.Errorf("ready = %+v", got.Ready)
+	}
+}
+
+func TestRunDigestJSONPreservesMarkdownAndDelivery(t *testing.T) {
+	runOnce := func(t *testing.T, asJSON bool) (stdout, md string, desktopCalls [][2]string, slackCalls []string) {
+		t.Helper()
+		t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+		in := fixtureInputs(t)
+		env := digestEnv{
+			open: func() ([]Bead, error) { return in.open, nil },
+			agents: func() ([]Agent, error) {
+				var out []Agent
+				for _, a := range in.agents {
+					out = append(out, a)
+				}
+				return out, nil
+			},
+			ticker: func() TickerState {
+				return TickerState{PRs: map[string]PR{"app-run": {URL: pr + "6"}}}
+			},
+			lookup: func(urls []string) (map[string]DigestPR, int, error) {
+				out := map[string]DigestPR{}
+				for _, u := range urls {
+					if p, ok := in.prs[u]; ok {
+						out[u] = p
+					}
+				}
+				return out, 1, nil
+			},
+		}
+		deliv := digestDelivery{
+			desktop: func(title, body string) error {
+				// Strip temp path suffix so the two runs can be compared directly.
+				body, _, _ = strings.Cut(body, "\n\nFull digest: ")
+				desktopCalls = append(desktopCalls, [2]string{title, body})
+				return nil
+			},
+			slack: func(msg string) error {
+				msg, _, _ = strings.Cut(msg, "\n\nFull digest: ")
+				slackCalls = append(slackCalls, msg)
+				return nil
+			},
+		}
+		var buf bytes.Buffer
+		if err := runDigestWith(Config{Repo: "/r"}, env, deliv, "desktop,slack", false, asJSON, t0, &buf); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(digestPath())
+		if err != nil {
+			t.Fatalf("digest.md not written: %v", err)
+		}
+		if _, err := os.Stat(digestStatePath()); err != nil {
+			t.Fatalf("digest-state.json not written: %v", err)
+		}
+		return buf.String(), string(b), desktopCalls, slackCalls
+	}
+
+	textOut, textMD, textDesktop, textSlack := runOnce(t, false)
+	jsonOut, jsonMD, jsonDesktop, jsonSlack := runOnce(t, true)
+
+	if textMD != jsonMD {
+		t.Errorf("digest.md changed under --json:\n--- text ---\n%s\n--- json ---\n%s", textMD, jsonMD)
+	}
+	if !slices.Equal(textDesktop, jsonDesktop) {
+		t.Errorf("desktop delivery changed: text=%v json=%v", textDesktop, jsonDesktop)
+	}
+	if !slices.Equal(textSlack, jsonSlack) {
+		t.Errorf("slack delivery changed: text=%v json=%v", textSlack, jsonSlack)
+	}
+	if !strings.Contains(textOut, "wrote ") {
+		t.Errorf("non-json stdout should keep status line, got %q", textOut)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("digest --json stdout is not valid JSON: %v\n%s", err, jsonOut)
+	}
+	for _, key := range []string{"at", "summary", "changes", "needs_you", "waiting", "merged", "rolling_out", "blocked", "in_progress", "ready", "backlog"} {
+		if _, ok := parsed[key]; !ok {
+			t.Errorf("digest --json missing key %q", key)
+		}
+	}
+}
+
+func TestDigestOptInLinearTracking(t *testing.T) {
+	in := fixtureInputs(t)
+	in.cfg = Config{}
+
+	cases := []struct {
+		name       string
+		cfg        Config
+		wantLinear string
+	}{
+		{
+			name:       "empty config omits Linear key",
+			cfg:        Config{Repo: "/r"},
+			wantLinear: "",
+		},
+		{
+			name:       "tracker none disables Linear even with prefixes and workspace",
+			cfg:        Config{Repo: "/r", Tracker: "none", LinearPrefixes: []string{"ENG"}, LinearWorkspace: "acme"},
+			wantLinear: "",
+		},
+		{
+			name:       "unset tracker with linear_prefixes preserves Linear key",
+			cfg:        Config{Repo: "/r", LinearPrefixes: []string{"ENG"}},
+			wantLinear: "ENG-1024",
+		},
+		{
+			name:       "unset tracker with linear_workspace preserves Linear key",
+			cfg:        Config{Repo: "/r", LinearWorkspace: "acme"},
+			wantLinear: "ENG-1024",
+		},
+		{
+			name:       "explicit tracker linear enables Linear key",
+			cfg:        Config{Repo: "/r", Tracker: "linear"},
+			wantLinear: "ENG-1024",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+			env := digestEnv{
+				cfg:     tc.cfg,
+				open:    func() ([]Bead, error) { return in.open, nil },
+				closed:  func(time.Time) ([]Bead, error) { return nil, nil },
+				agents:  func() ([]Agent, error) { return nil, nil },
+				ticker:  func() TickerState { return TickerState{} },
+				snoozes: func() SnoozeState { return SnoozeState{} },
+				lookup: func(urls []string) (map[string]DigestPR, int, error) {
+					out := map[string]DigestPR{}
+					for _, u := range urls {
+						if p, ok := in.prs[u]; ok {
+							out[u] = p
+						}
+					}
+					return out, 1, nil
+				},
+			}
+			var buf bytes.Buffer
+			if err := runDigestWith(tc.cfg, env, digestDelivery{}, "stdout", false, true, t0, &buf); err != nil {
+				t.Fatalf("runDigestWith: %v", err)
+			}
+			var parsed struct {
+				InProgress []struct {
+					Bead   string `json:"bead"`
+					Linear string `json:"linear"`
+				} `json:"in_progress"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+				t.Fatalf("unmarshal digest json: %v\n%s", err, buf.String())
+			}
+			found := false
+			for _, it := range parsed.InProgress {
+				if it.Bead == "app-review" {
+					found = true
+					if it.Linear != tc.wantLinear {
+						t.Errorf("app-review Linear = %q, want %q", it.Linear, tc.wantLinear)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("app-review missing from digest JSON: %s", buf.String())
+			}
+		})
 	}
 }
