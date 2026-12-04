@@ -127,6 +127,7 @@ Usage:
   quartermaster schedule list|check|run ...            manage standing recurring scheduled missions ([schedules.<name>])
   quartermaster distill scan|list|show|approve|dismiss ...
                                                        closed-loop post-mortem distillation and compounding harness proposals
+  quartermaster gitea get <endpoint> [-R R] [--jq Q]   read-only Gitea API GET through gt (the close verifier's API read)
   quartermaster configure [--repo PATH] [--forge M]    first-time setup: auto-detect config, ~/.local/bin link,
                 [--tracker T] [--agent K]              agent view, and summary (M: github|auto|none; T: none|linear;
                 [--branch-prefix P] [--operator WHO]   never overwrites an existing config.toml)
@@ -309,6 +310,11 @@ func run(args []string) error {
 			cfg = defaultConfig()
 		}
 		return gateCmd(pos, *expect, *target, cfg.Autonomy, os.Stdin, os.Stdout)
+	}
+	// gitea get is the close verifier's read-only Gitea API call: no config,
+	// no directory migration, nothing but gt's output.
+	if args[0] == "gitea" {
+		return giteaCmd(args[1:], os.Stdout, os.Stderr)
 	}
 	// bd-proxy is sshd's forced command: no directory migration and nothing
 	// but bd's own output on stdout.
