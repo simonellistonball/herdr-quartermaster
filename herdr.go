@@ -29,6 +29,8 @@ type Agent struct {
 	Seq         int64  `json:"state_change_seq"`
 	// Session is the conversation running in the pane, when herdr knows it.
 	Session AgentSession `json:"agent_session"`
+	// Tokens are the sidebar tokens on its pane (sh_state, sh_rank).
+	Tokens map[string]string `json:"tokens,omitempty"`
 	// Host is the quartermaster host whose herdr server listed the agent.
 	// Names and pane ids are only unique per server.
 	Host string `json:"-"`
@@ -43,6 +45,9 @@ type Herdr struct {
 	// (herdr --machine <label> ...); host is the quartermaster host it is.
 	machine string
 	host    string
+	// mux, when set, is the backend every call goes to instead of herdr
+	// (homelab fork: mux.go, hc.go).
+	mux muxBackend
 }
 
 func newHerdr() Herdr {
@@ -50,7 +55,7 @@ func newHerdr() Herdr {
 	if bin == "" {
 		bin = "herdr"
 	}
-	return Herdr{bin: bin}
+	return Herdr{bin: bin, mux: selectedMux()}
 }
 
 // on returns h pinned to the herdr server at socket.
@@ -93,6 +98,9 @@ func pinSocket(env []string, socket string) []string {
 
 // output runs a herdr command and returns what it printed.
 func (h Herdr) output(timeout time.Duration, args ...string) ([]byte, error) {
+	if h.mux != nil {
+		return nil, errMuxUnsupported("herdr " + strings.Join(args[:min(2, len(args))], " "))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	argv := args
@@ -184,6 +192,10 @@ func (h Herdr) Agents() ([]Agent, error) {
 // observedAgents keeps native workers usable during a Herdr outage, while
 // reporting that absence from a partial list is not evidence of an exit.
 func (h Herdr) observedAgents() ([]Agent, bool, error) {
+	if h.mux != nil {
+		agents, err := h.mux.Agents(h.where())
+		return agents, err == nil, err
+	}
 	var native []Agent
 	if h.hostName() == localHost {
 		native = rpcAgents()
@@ -253,6 +265,9 @@ func focusFlag(focus bool) string {
 }
 
 func (h Herdr) WorktreeCreate(repo, branch, base, label string, focus bool) (Opened, error) {
+	if h.mux != nil {
+		return h.mux.WorktreeCreate(h.where(), repo, branch, base, label)
+	}
 	res, err := h.call(60*time.Second, "worktree", "create", "--cwd", repo, "--branch", branch, "--base", base, "--label", label, focusFlag(focus))
 	if err != nil {
 		return Opened{}, err
@@ -261,6 +276,9 @@ func (h Herdr) WorktreeCreate(repo, branch, base, label string, focus bool) (Ope
 }
 
 func (h Herdr) WorktreeOpen(repo, branch, label string, focus bool) (Opened, error) {
+	if h.mux != nil {
+		return h.mux.WorktreeOpen(h.where(), repo, branch, label)
+	}
 	res, err := h.call(60*time.Second, "worktree", "open", "--cwd", repo, "--branch", branch, "--label", label, focusFlag(focus))
 	if err != nil {
 		return Opened{}, err
@@ -281,6 +299,9 @@ func (h Herdr) WorktreeOpenPath(repo, path, label string, focus bool) (Opened, e
 // WorktreeRemove removes a workspace's worktree checkout. herdr refuses one
 // with modified or untracked files unless force is set.
 func (h Herdr) WorktreeRemove(workspace string, force bool) error {
+	if h.mux != nil {
+		return h.mux.WorktreeRemove(h.where(), workspace, force)
+	}
 	args := []string{"worktree", "remove", "--workspace", workspace}
 	if force {
 		args = append(args, "--force")
@@ -298,6 +319,9 @@ type Worktree struct {
 }
 
 func (h Herdr) Worktrees(repo string) ([]Worktree, error) {
+	if h.mux != nil {
+		return h.mux.Worktrees(h.where(), repo)
+	}
 	params := map[string]any{}
 	if repo != "" {
 		params["cwd"] = repo
@@ -319,6 +343,9 @@ type Workspace struct {
 }
 
 func (h Herdr) Workspaces() ([]Workspace, error) {
+	if h.mux != nil {
+		return nil, errMuxUnsupported("workspace list")
+	}
 	res, err := h.callRPC(callTimeout, "workspace.list", map[string]any{}, "workspace", "list")
 	if err != nil {
 		return nil, err
@@ -346,11 +373,17 @@ func (h Herdr) Workspaces() ([]Workspace, error) {
 }
 
 func (h Herdr) WorkspaceClose(workspace string) error {
+	if h.mux != nil {
+		return errMuxUnsupported("workspace close")
+	}
 	_, err := h.callRPC(callTimeout, "workspace.close", map[string]any{"workspace_id": workspace}, "workspace", "close", workspace)
 	return err
 }
 
 func (h Herdr) WorkspaceCreate(cwd, label string, focus bool) (Opened, error) {
+	if h.mux != nil {
+		return h.mux.WorkspaceCreate(h.where(), cwd, label)
+	}
 	res, err := h.call(callTimeout, "workspace", "create", "--cwd", cwd, "--label", label, focusFlag(focus))
 	if err != nil {
 		return Opened{}, err
@@ -360,6 +393,9 @@ func (h Herdr) WorkspaceCreate(cwd, label string, focus bool) (Opened, error) {
 
 // WorkspaceLabel is the label of a workspace.
 func (h Herdr) WorkspaceLabel(workspace string) (string, error) {
+	if h.mux != nil {
+		return h.mux.WorkspaceLabel(h.where(), workspace)
+	}
 	res, err := h.callRPC(callTimeout, "workspace.get", map[string]any{"workspace_id": workspace}, "workspace", "get", workspace)
 	if err != nil {
 		return "", err
@@ -373,23 +409,35 @@ func (h Herdr) WorkspaceLabel(workspace string) (string, error) {
 }
 
 func (h Herdr) WorkspaceRename(workspace, label string) error {
+	if h.mux != nil {
+		return h.mux.WorkspaceRename(h.where(), workspace, label)
+	}
 	_, err := h.callRPC(callTimeout, "workspace.rename", map[string]any{"workspace_id": workspace, "label": label}, "workspace", "rename", workspace, label)
 	return err
 }
 
 func (h Herdr) TabRename(tab, label string) error {
+	if h.mux != nil {
+		return h.mux.TabRename(h.where(), tab, label)
+	}
 	_, err := h.callRPC(callTimeout, "tab.rename", map[string]any{"tab_id": tab, "label": label}, "tab", "rename", tab, label)
 	return err
 }
 
 // Run types a command into a pane's shell and presses Enter.
 func (h Herdr) Run(pane, command string) error {
+	if h.mux != nil {
+		return h.mux.Run(h.where(), pane, command)
+	}
 	_, err := h.call(10*time.Second, "pane", "run", pane, command)
 	return err
 }
 
 // AgentStart starts an agent in a pane; agentArgs go to the agent's own CLI.
 func (h Herdr) AgentStart(name, kind, pane string, agentArgs ...string) error {
+	if h.mux != nil {
+		return h.mux.AgentStart(h.where(), name, kind, pane, agentArgs...)
+	}
 	args := []string{"agent", "start", name, "--kind", kind, "--pane", pane, "--timeout", "30000"}
 	if len(agentArgs) > 0 {
 		args = append(append(args, "--"), agentArgs...)
@@ -401,6 +449,9 @@ func (h Herdr) AgentStart(name, kind, pane string, agentArgs ...string) error {
 // ForegroundArgv is the argv of each process in a pane's foreground group:
 // for an idle agent, the agent itself.
 func (h Herdr) ForegroundArgv(pane string) ([][]string, error) {
+	if h.mux != nil {
+		return h.mux.ForegroundArgv(h.where(), pane)
+	}
 	params := map[string]any{}
 	if pane != "" {
 		params["pane_id"] = pane
@@ -433,6 +484,9 @@ type Pane struct {
 }
 
 func (h Herdr) Panes(workspace string) ([]Pane, error) {
+	if h.mux != nil {
+		return h.mux.Panes(h.where(), workspace)
+	}
 	params := map[string]any{}
 	if workspace != "" {
 		params["workspace_id"] = workspace
@@ -462,6 +516,9 @@ func (h Herdr) Prompt(target, text string) error {
 		_, err := rpcTell(id, text)
 		return err
 	}
+	if h.mux != nil {
+		return h.mux.Prompt(h.where(), target, text)
+	}
 	_, err := h.callRPC(callTimeout, "agent.prompt", map[string]any{"target": target, "text": text}, "agent", "prompt", target, text)
 	return err
 }
@@ -470,6 +527,9 @@ func (h Herdr) Prompt(target, text string) error {
 func (h Herdr) Read(target string, lines int, timeout time.Duration) (string, error) {
 	if id, ok := rpcAgentID(target); ok {
 		return rpcRead(id, lines)
+	}
+	if h.mux != nil {
+		return h.mux.Read(h.where(), target, lines, timeout)
 	}
 	if sock := h.directSocketPath(); sock != "" {
 		params := map[string]any{
@@ -505,6 +565,9 @@ func (h Herdr) SendKeys(target string, keys ...string) error {
 	if _, ok := rpcAgentID(target); ok {
 		return fmt.Errorf("native RPC workers have no terminal; use rpc cancel/stop")
 	}
+	if h.mux != nil {
+		return h.mux.SendKeys(h.where(), target, keys...)
+	}
 	if keys == nil {
 		keys = []string{}
 	}
@@ -513,6 +576,9 @@ func (h Herdr) SendKeys(target string, keys ...string) error {
 }
 
 func (h Herdr) Rename(pane, name string) error {
+	if h.mux != nil {
+		return h.mux.Rename(h.where(), pane, name)
+	}
 	_, err := h.callRPC(callTimeout, "agent.rename", map[string]any{"target": pane, "name": name}, "agent", "rename", pane, name)
 	return err
 }
@@ -521,12 +587,18 @@ func (h Herdr) Focus(target string) error {
 	if _, ok := rpcAgentID(target); ok {
 		return fmt.Errorf("native RPC workers have no terminal; use rpc output/events")
 	}
+	if h.mux != nil {
+		return h.mux.Focus(h.where(), target)
+	}
 	_, err := h.callRPC(callTimeout, "agent.focus", map[string]any{"target": target}, "agent", "focus", target)
 	return err
 }
 
 // Notify reports submission errors, not evidence that a human saw the alert.
 func (h Herdr) Notify(title, body string) error {
+	if h.mux != nil {
+		return h.mux.Notify(h.where(), title, body)
+	}
 	_, err := h.callRPC(callTimeout, "notification.show", map[string]any{"title": title, "body": body}, "notification", "show", title, "--body", body)
 	return err
 }
@@ -536,6 +608,9 @@ func (h Herdr) Notify(title, body string) error {
 func (h Herdr) ReportState(pane string, tokens map[string]string, ttl time.Duration) error {
 	if _, ok := rpcAgentID(pane); ok {
 		return nil
+	}
+	if h.mux != nil {
+		return h.mux.ReportState(h.where(), pane, tokens, ttl)
 	}
 	args := []string{"pane", "report-metadata", pane, "--source", source, "--ttl-ms", strconv.FormatInt(ttl.Milliseconds(), 10)}
 	for k, v := range tokens {
@@ -557,6 +632,10 @@ func (h Herdr) ClearState(pane string) {
 	if _, ok := rpcAgentID(pane); ok {
 		return
 	}
+	if h.mux != nil {
+		h.mux.ClearState(h.where(), pane)
+		return
+	}
 	for _, src := range append([]string{source}, legacyNames...) {
 		params := map[string]any{
 			"pane_id": pane,
@@ -568,6 +647,9 @@ func (h Herdr) ClearState(pane string) {
 }
 
 func (h Herdr) OpenPane(entrypoint string) error {
+	if h.mux != nil {
+		return h.mux.OpenPane(h.where(), entrypoint)
+	}
 	_, err := h.call(callTimeout, "plugin", "pane", "open", "--plugin", source, "--entrypoint", entrypoint)
 	return err
 }

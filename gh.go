@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -702,6 +704,10 @@ func (g GH) RateLimit() (GHRateLimit, error) {
 
 // Mine lists the user's recent PRs in the repo, newest first.
 func (g GH) Mine() ([]PR, error) {
+	if host, slug, ok := giteaRepo(g.repo); ok {
+		ps, err := Gitea{host}.mine(slug, "all", 100)
+		return giteaPRs(ps), err
+	}
 	if hc := g.httpClient(); hc != nil {
 		ref, err := hc.resolveRepo(g.repo)
 		if err == nil {
@@ -722,6 +728,9 @@ func (g GH) Mine() ([]PR, error) {
 }
 
 func (g GH) View(url string, detail bool) (PR, error) {
+	if gt, slug, n, ok := giteaPRRef(url); ok {
+		return gt.view(slug, n, detail)
+	}
 	if hc := g.httpClient(); hc != nil {
 		if ref, ok := parseGHPRURL(url, hc.allowedHost); ok {
 			ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
@@ -746,6 +755,9 @@ func (g GH) View(url string, detail bool) (PR, error) {
 
 // MarkBotReviews flags pr's bot reviews, which only the REST API marks.
 func (g GH) MarkBotReviews(pr *PR) error {
+	if isGiteaURL(pr.URL) {
+		return nil // Gitea's reviews carry no user type; isBot reads the [bot] suffix
+	}
 	if len(pr.Reviews) == 0 {
 		return nil
 	}
@@ -775,6 +787,37 @@ func (g GH) MarkBotReviews(pr *PR) error {
 // Gates fetches the merge gate of every PR in one GraphQL query per host, keyed
 // by URL. A PR missing from the result has no gate and so is not ready.
 func (g GH) Gates(prs []PR, now time.Time) (map[string]MergeGate, error) {
+	gates, err := giteaGates(prs, now)
+	ghGates, ghErr := g.githubGates(slices.DeleteFunc(slices.Clone(prs), func(pr PR) bool { return isGiteaURL(pr.URL) }), now)
+	for u, gate := range ghGates {
+		gates[u] = gate
+	}
+	return gates, errors.Join(err, ghErr)
+}
+
+// giteaGates is Gates for the Gitea PRs among prs, a few at a time.
+func giteaGates(prs []PR, now time.Time) (map[string]MergeGate, error) {
+	gates := map[string]MergeGate{}
+	var mu sync.Mutex
+	var errs []error
+	eachLimit(len(prs), ghParallel, func(i int) {
+		gt, slug, n, ok := giteaPRRef(prs[i].URL)
+		if !ok {
+			return
+		}
+		gate, err := gt.gate(slug, n, now)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			errs = append(errs, err)
+			return
+		}
+		gates[prs[i].URL] = gate
+	})
+	return gates, errors.Join(errs...)
+}
+
+func (g GH) githubGates(prs []PR, now time.Time) (map[string]MergeGate, error) {
 	extraHost := ""
 	if g.http != nil {
 		extraHost = g.http.allowedHost
@@ -857,6 +900,14 @@ const lookupBatch = 50
 // query per lookupBatch PRs, where a gh pr view each would cost a point each.
 // A PR GitHub can't resolve is missing from the result.
 func (g GH) Lookup(urls []string) (map[string]PR, error) {
+	urls, onGitea := splitGitea(urls)
+	prs, gtErr := giteaLookup(onGitea)
+	if gtErr != nil && len(urls) == 0 {
+		return prs, gtErr
+	}
+	if prs == nil {
+		prs = map[string]PR{}
+	}
 	extraHost := ""
 	if g.http != nil {
 		extraHost = g.http.allowedHost
@@ -869,7 +920,6 @@ func (g GH) Lookup(urls []string) (map[string]PR, error) {
 		}
 		byHost[ref.Host] = append(byHost[ref.Host], u)
 	}
-	prs := map[string]PR{}
 	for _, host := range sortedKeys(byHost) {
 		for chunk := range slices.Chunk(byHost[host], lookupBatch) {
 			var q strings.Builder
@@ -888,14 +938,22 @@ func (g GH) Lookup(urls []string) (map[string]PR, error) {
 			}
 			out, err := g.graphqlForHost(host, "{ "+q.String()+"}")
 			if err != nil {
-				return prs, err
+				return prs, errors.Join(gtErr, err)
 			}
 			if err := parseLookup(out, alias, prs); err != nil {
-				return prs, err
+				return prs, errors.Join(gtErr, err)
 			}
 		}
 	}
-	return prs, nil
+	return prs, gtErr
+}
+
+func giteaPRs(ps []giteaPull) []PR {
+	prs := make([]PR, 0, len(ps))
+	for _, p := range ps {
+		prs = append(prs, p.pr())
+	}
+	return prs
 }
 
 // lookupFields are listFields in GraphQL.

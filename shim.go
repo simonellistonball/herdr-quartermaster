@@ -630,7 +630,7 @@ func runCmd(args []string, r shimRun) error {
 	if sock == "" {
 		return errors.New("no executor socket: refusing GitHub mutation without its merge policy")
 	}
-	p := Plan{Actor: strings.TrimSpace("worker " + r.getenv("HERDR_PANE_ID")), Source: "shim", Steps: []Step{s}}
+	p := Plan{Actor: strings.TrimSpace("worker " + muxSelfFrom(r.getenv)), Source: "shim", Steps: []Step{s}}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err

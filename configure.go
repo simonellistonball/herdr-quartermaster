@@ -89,7 +89,7 @@ func liveConfigureEnv() configureEnv {
 		},
 		binDir: filepath.Join(home, ".local", "bin"),
 		setView: func() error {
-			return setView(socketRPC{herdrSocket()})
+			return setView(viewRPC())
 		},
 	}
 }

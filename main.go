@@ -46,6 +46,9 @@ Usage:
                                                        results (its dlg- id) or a desk item nothing else clears
                                                        (its event id); never reads or writes the inbox
   quartermaster dispatch <bead> [--agent K] [--role R] [--focus]  start a worker on a bead (worktree or role dir)
+                 [--mcp a,b]                            with these MCP servers beyond the minimum (adds mcp: labels)
+  quartermaster mcp [list [<bead>]]                    MCP servers to choose from; with a bead, what its worker gets
+  quartermaster mcp add|remove <bead> <name>...        set a bead's MCP servers; its worker restarts with them once idle
                 [--host H] [--force] [--by WHO]        on host H (default: the bead's host: label, else
                                                        local); --force ignores needs: and held lock: labels;
                                                        --role selects a built-in or [roles.<name>] role
@@ -113,6 +116,8 @@ Usage:
   quartermaster resume [<bead>...] [--agent K]         restart exited agents in their worktrees, continuing
                 [--by WHO]                             their last conversation (all resumable if none given)
   quartermaster stale [--days N] [--release]           claims with no agent or worktree untouched N days
+  quartermaster park [--keep N] [--dry-run] [<agent>...] stop idle workers, keeping worktrees (resume brings them back)
+  quartermaster mux [status]                           which multiplexer (herdr or hc, [mux] backend) and its socket
                 [--by WHO]                             (default 7); --release reopens them
   quartermaster verify [<bead>...] [--yes]             stale beads with evidence they are already done; --yes
                                                        closes (at autonomy level 3+) or flags them like the ticker
@@ -346,6 +351,9 @@ func run(args []string) error {
 		return err
 	}
 	h := newHerdr()
+	if ok, err := forkCommand(cfg, h, args); ok {
+		return err
+	}
 	if args[0] == "watch" {
 		return watchCmd(cfg, liveWatchEnv(cfg, h.on(cfg.coordSocket())), args[1:], os.Stdout)
 	}
@@ -435,6 +443,7 @@ func run(args []string) error {
 	directFlag := fs.Bool("direct", false, "coordinator: open or focus the coordinator in its home, whatever coordinator_mode says")
 	execFlag := fs.Bool("exec", false, "coordinator (delegated mode): focus a running Layer 2, or show quartermaster-exec's status and transcript tail, without starting it")
 	viewFlag := fs.String("view", contextViewAuto, "context: desk, exec or auto (desk in delegated mode from the desk session, else exec)")
+	mcpFlag := fs.String("mcp", "", "dispatch: MCP servers the worker needs beyond the minimum, comma-separated (adds mcp:<name> labels)")
 	by := fs.String("by", "coordinator", "dispatch, focus, resume, stale --release, answer, close: who decided; anyone other than the operator needs the bead's autonomy level to reach the step's class")
 	pos, err := interspersed(fs, rest)
 	if err != nil {
@@ -472,9 +481,20 @@ func run(args []string) error {
 		fmt.Println(msg)
 	case "desk":
 		return deskOpenCmd(cfg, h, *kind, pos, fs)
+	case "mcp":
+		return mcpCmd(cfg, Beads{}, pos, os.Stdout)
 	case "dispatch":
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
+			return fmt.Errorf("usage: quartermaster dispatch <bead> [--agent claude|codex|muse|pi|agy] [--role R] [--mcp a,b] [--rollout-target T] [--max-iterations N] [--spend USD] [--harness-dir DIR] [--freeze PATH] [--focus] [--host H] [--force]")
+		}
+		if *mcpFlag != "" {
+			b, err := Beads{}.Show(pos[0])
+			if err != nil {
+				return err
+			}
+			if err := setMCPLabels(cfg, Beads{}, b, strings.Split(*mcpFlag, ","), true, os.Stderr); err != nil {
+				return err
+			}
 		}
 		msg, err := dispatch(cfg, h, pos[0], DispatchOpts{
 			Kind:          *kind,
@@ -770,7 +790,7 @@ func run(args []string) error {
 	case "startup":
 		// Herdr runs this when the plugin loads. Views don't survive a server
 		// restart, so the view is set again here.
-		if err := setView(socketRPC{herdrSocket()}); err != nil {
+		if err := setView(viewRPC()); err != nil {
 			fmt.Fprintln(os.Stderr, "quartermaster: agent view:", err)
 		}
 		return tickerStart(cfg)
@@ -798,7 +818,7 @@ func run(args []string) error {
 		if err := tickerStop(); err != nil {
 			return err
 		}
-		if err := unconfigure(socketRPC{herdrSocket()}, h.Agents, h.ClearState); err != nil {
+		if err := unconfigure(viewRPC(), h.Agents, h.ClearState); err != nil {
 			return err
 		}
 		fmt.Println("agent view and sidebar tokens removed")

@@ -1974,7 +1974,7 @@ func TestVerifierLiveReadOnlyCacheBinding(t *testing.T) {
 
 func TestVerifierExtraAllowedTools(t *testing.T) {
 	t.Parallel()
-	extras := []string{"Bash(newsagent-ro-psql:*)", "Bash(gt pr view:*)"}
+	extras := []string{"Bash(newsagent-ro-psql:*)", "Bash(dig:*)"}
 
 	// Only extra_allowed_tools set: the default argv plus those entries.
 	argv, err := (VerifierConfig{ExtraAllowedTools: extras}).command()
@@ -1991,14 +1991,14 @@ func TestVerifierExtraAllowedTools(t *testing.T) {
 	}
 
 	// Explicit claude backend behaves the same; entries are trimmed and deduped.
-	argv, err = (VerifierConfig{Backend: "claude", ExtraAllowedTools: []string{" Bash(newsagent-ro-psql:*) ", "Bash(gt pr view:*)", "Bash(gh pr view:*)"}}).command()
+	argv, err = (VerifierConfig{Backend: "claude", ExtraAllowedTools: []string{" Bash(newsagent-ro-psql:*) ", "Bash(dig:*)", "Bash(gh pr view:*)", "Bash(gt pr view:*)"}}).command()
 	if err != nil || !slices.Equal(argv, want) {
 		t.Fatalf("claude backend argv = %q, %v", argv, err)
 	}
 
 	// Loaded from config.toml.
 	cfg := defaultConfig()
-	if _, err := toml.Decode("[verifier]\nextra_allowed_tools = [\"Bash(newsagent-ro-psql:*)\", \"Bash(gt pr view:*)\"]\n", &cfg); err != nil {
+	if _, err := toml.Decode("[verifier]\nextra_allowed_tools = [\"Bash(newsagent-ro-psql:*)\", \"Bash(dig:*)\"]\n", &cfg); err != nil {
 		t.Fatal(err)
 	}
 	if argv, err := cfg.Verifier.command(); err != nil || !slices.Equal(argv, want) {

@@ -190,12 +190,18 @@ type shiftEnv struct {
 // PaneClose closes one Herdr terminal pane without removing any git worktree or
 // branch on disk.
 func (h Herdr) PaneClose(pane string) error {
+	if h.mux != nil {
+		return errMuxUnsupported("pane close")
+	}
 	_, err := h.call(callTimeout, "pane", "close", pane)
 	return err
 }
 
 // PaneSplit creates a new pane beside pane rooted at cwd and returns its pane ID.
 func (h Herdr) PaneSplit(pane, cwd string, focus bool) (string, error) {
+	if h.mux != nil {
+		return "", errMuxUnsupported("pane split")
+	}
 	args := []string{"pane", "split", "--pane", pane, "--direction", "right"}
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
