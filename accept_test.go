@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestAcceptanceCriteria(t *testing.T) {
@@ -1967,5 +1969,81 @@ func TestVerifierLiveReadOnlyCacheBinding(t *testing.T) {
 	f.outs = []string{failOut}
 	if err := closeBead(cfg, f.env(), f.bead.ID, "done", "worker", io.Discard); !errors.Is(err, errVerifyFailed) || len(f.prompts) != 2 {
 		t.Fatalf("changed allow_commands reused stale pass: err=%v prompts=%d", err, len(f.prompts))
+	}
+}
+
+func TestVerifierExtraAllowedTools(t *testing.T) {
+	t.Parallel()
+	extras := []string{"Bash(newsagent-ro-psql:*)", "Bash(gt pr view:*)"}
+
+	// Only extra_allowed_tools set: the default argv plus those entries.
+	argv, err := (VerifierConfig{ExtraAllowedTools: extras}).command()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := slices.Clone(defaultVerifierCommand)
+	want[len(want)-1] += "," + strings.Join(extras, ",")
+	if !slices.Equal(argv, want) {
+		t.Fatalf("argv = %q\nwant  %q", argv, want)
+	}
+	if defaultVerifierCommand[len(defaultVerifierCommand)-1] != strings.Join(claudeCoreAllowedTools, ",") {
+		t.Fatal("extra_allowed_tools mutated defaultVerifierCommand")
+	}
+
+	// Explicit claude backend behaves the same; entries are trimmed and deduped.
+	argv, err = (VerifierConfig{Backend: "claude", ExtraAllowedTools: []string{" Bash(newsagent-ro-psql:*) ", "Bash(gt pr view:*)", "Bash(gh pr view:*)"}}).command()
+	if err != nil || !slices.Equal(argv, want) {
+		t.Fatalf("claude backend argv = %q, %v", argv, err)
+	}
+
+	// Loaded from config.toml.
+	cfg := defaultConfig()
+	if _, err := toml.Decode("[verifier]\nextra_allowed_tools = [\"Bash(newsagent-ro-psql:*)\", \"Bash(gt pr view:*)\"]\n", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if argv, err := cfg.Verifier.command(); err != nil || !slices.Equal(argv, want) {
+		t.Fatalf("config.toml argv = %q, %v", argv, err)
+	}
+
+	// Live-readonly also carries them, alongside its own rules and denies.
+	live := VerifierConfig{Mode: verifierModeLiveReadOnly, AllowCommands: []string{"kubectl logs"}, ExtraAllowedTools: extras}
+	argv, err = live.command()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := argv[slices.Index(argv, "--allowedTools")+1]
+	for _, e := range append(extras, "Bash(kubectl logs:*)") {
+		if !strings.Contains(allowed, e) {
+			t.Errorf("live-readonly --allowedTools lacks %q", e)
+		}
+	}
+	if !slices.Contains(argv, "--disallowedTools") {
+		t.Error("live-readonly lost --disallowedTools")
+	}
+
+	invalid := map[string]struct {
+		cfg  VerifierConfig
+		want string
+	}{
+		"agy backend":      {VerifierConfig{Backend: "agy", ExtraAllowedTools: extras}, "needs backend"},
+		"pi backend":       {VerifierConfig{Backend: "pi", ExtraAllowedTools: extras}, "needs backend"},
+		"custom command":   {VerifierConfig{Command: []string{"x"}, ExtraAllowedTools: extras}, "cannot be combined with command"},
+		"empty entry":      {VerifierConfig{ExtraAllowedTools: []string{" "}}, "empty entry"},
+		"comma":            {VerifierConfig{ExtraAllowedTools: []string{"Bash(a:*),Bash(b:*)"}}, "one rule per entry"},
+		"not a rule":       {VerifierConfig{ExtraAllowedTools: []string{"Bash newsagent"}}, "permission rule"},
+		"write":            {VerifierConfig{ExtraAllowedTools: []string{"Write"}}, "write tools"},
+		"edit scoped":      {VerifierConfig{ExtraAllowedTools: []string{"Edit(/tmp/**)"}}, "write tools"},
+		"bare bash":        {VerifierConfig{ExtraAllowedTools: []string{"Bash"}}, "unrestricted Bash"},
+		"bash star":        {VerifierConfig{ExtraAllowedTools: []string{"Bash(*)"}}, "unrestricted Bash"},
+		"bash colon star":  {VerifierConfig{ExtraAllowedTools: []string{"Bash(:*)"}}, "unrestricted Bash"},
+		"shell":            {VerifierConfig{ExtraAllowedTools: []string{"Bash(bash:*)"}}, "forbidden"},
+		"interpreter":      {VerifierConfig{ExtraAllowedTools: []string{"Bash(python3 -c:*)"}}, "forbidden"},
+		"unbalanced paren": {VerifierConfig{ExtraAllowedTools: []string{"Bash(gt pr view:*"}}, "permission rule"},
+	}
+	for name, tc := range invalid {
+		_, err := tc.cfg.command()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
 	}
 }

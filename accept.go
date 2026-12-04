@@ -101,6 +101,15 @@ type VerifierConfig struct {
 	// `claude --mcp-config` (still with --strict-mcp-config) when backend is
 	// "claude" and AllowMCP is configured.
 	MCPConfig string `toml:"mcp_config"`
+	// ExtraAllowedTools appends operator-chosen Claude Code allow rules (e.g.
+	// "Bash(newsagent-ro-psql:*)") to the built-in claude verifier's
+	// --allowedTools, in strict or live-readonly mode, so a local addition
+	// keeps tracking later changes to the default invocation instead of
+	// freezing a copied [verifier] command. The verifier runs with
+	// --setting-sources "", so this is the only way local allow rules reach
+	// it. Only backend "claude" without a custom command accepts it; write
+	// tools and unrestricted Bash are rejected, and built-in denies still win.
+	ExtraAllowedTools []string `toml:"extra_allowed_tools"`
 }
 
 // defaultVerifierCommand is a headless Claude that can read and nothing else:
@@ -1235,6 +1244,19 @@ func (v VerifierConfig) validate() error {
 			return fmt.Errorf("[verifier] invalid model %q", v.Model)
 		}
 	}
+	if len(v.ExtraAllowedTools) > 0 {
+		if v.Backend != "" && v.Backend != "claude" {
+			return fmt.Errorf("[verifier] extra_allowed_tools needs backend \"claude\" (got %q)", v.Backend)
+		}
+		if len(v.Command) > 0 {
+			return errors.New("[verifier] extra_allowed_tools cannot be combined with command; drop command to extend the built-in claude verifier")
+		}
+		for _, e := range v.ExtraAllowedTools {
+			if err := validateExtraAllowedTool(e); err != nil {
+				return err
+			}
+		}
+	}
 	if v.Backend == "pi" {
 		if len(v.Command) != 0 {
 			return errors.New("verifier backend pi cannot be combined with command")
@@ -1344,7 +1366,7 @@ func (v VerifierConfig) command() ([]string, error) {
 			return v.Command, nil
 		}
 		if !v.isLiveReadOnly() && !v.hasPolicyFields() {
-			return defaultVerifierCommand, nil
+			return v.defaultCommandWithExtras(), nil
 		}
 		return v.claudeVerifierCommand(), nil
 	default:
@@ -1503,6 +1525,76 @@ func (v VerifierConfig) agyVerifierCommand() ([]string, error) {
 	return args, nil
 }
 
+// defaultCommandWithExtras is defaultVerifierCommand with ExtraAllowedTools
+// appended to its --allowedTools value, and defaultVerifierCommand itself
+// when there are none.
+func (v VerifierConfig) defaultCommandWithExtras() []string {
+	extras := v.extraAllowedTools()
+	if len(extras) == 0 {
+		return defaultVerifierCommand
+	}
+	argv := slices.Clone(defaultVerifierCommand)
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "--allowedTools" {
+			argv[i+1] = strings.Join(dedupStrings(append(strings.Split(argv[i+1], ","), extras...)), ",")
+			break
+		}
+	}
+	return argv
+}
+
+// extraAllowedTools returns the trimmed ExtraAllowedTools entries.
+func (v VerifierConfig) extraAllowedTools() []string {
+	var out []string
+	for _, e := range v.ExtraAllowedTools {
+		if t := strings.TrimSpace(e); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+var (
+	// claudeToolRuleRE is a Claude Code permission rule: a tool name with an
+	// optional parenthesised specifier, e.g. "Bash(gt pr view:*)" or
+	// "mcp__grafana__query_prometheus".
+	claudeToolRuleRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]*)(?:\((.+)\))?$`)
+	// claudeWriteTools can never be allowed to the read-only verifier.
+	claudeWriteTools = map[string]bool{"edit": true, "multiedit": true, "write": true, "notebookedit": true}
+)
+
+// validateExtraAllowedTool rejects entries that are not a single Claude
+// permission rule or that would hand the verifier writes or an unrestricted
+// shell.
+func validateExtraAllowedTool(raw string) error {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return errors.New("[verifier] extra_allowed_tools has an empty entry")
+	}
+	if strings.ContainsAny(t, ",\r\n\x00") {
+		return fmt.Errorf("[verifier] extra_allowed_tools %q: one rule per entry (no commas or newlines)", raw)
+	}
+	m := claudeToolRuleRE.FindStringSubmatch(t)
+	if m == nil {
+		return fmt.Errorf("[verifier] extra_allowed_tools %q: want a Claude Code permission rule like \"Bash(cmd sub:*)\"", raw)
+	}
+	name, spec := m[1], strings.TrimSpace(m[2])
+	if claudeWriteTools[strings.ToLower(name)] {
+		return fmt.Errorf("[verifier] extra_allowed_tools %q: write tools are forbidden in the read-only verifier", raw)
+	}
+	if strings.EqualFold(name, "Bash") {
+		if spec == "" || strings.Trim(spec, "*: ") == "" {
+			return fmt.Errorf("[verifier] extra_allowed_tools %q: unrestricted Bash is forbidden; name a command prefix like \"Bash(cmd sub:*)\"", raw)
+		}
+		exe := strings.Fields(spec)[0]
+		exe = strings.TrimSuffix(exe, ":*")
+		if verifierForbiddenExecutables[strings.ToLower(exe)] {
+			return fmt.Errorf("[verifier] extra_allowed_tools %q: executable %q is forbidden in the read-only verifier", raw, exe)
+		}
+	}
+	return nil
+}
+
 func (v VerifierConfig) claudeVerifierCommand() []string {
 	allowed := append([]string{"Read", "Grep", "Glob"}, claudeCoreBashAllowedTools...)
 	disallowed := []string{
@@ -1634,6 +1726,8 @@ func (v VerifierConfig) claudeVerifierCommand() []string {
 			disallowed = append(disallowed, "mcp__"+srv+"__"+tool)
 		}
 	}
+
+	allowed = append(allowed, v.extraAllowedTools()...)
 
 	args := []string{
 		"claude", "-p",
