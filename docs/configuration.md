@@ -133,6 +133,7 @@ minutes = 15              # one run's time limit
 # deny_mcp = []           # extra MCP deny rules
 # deny_paths = []         # extra credential/secret paths denied to file readers
 # mcp_config = ""         # claude live-readonly only: MCP JSON file for --strict-mcp-config
+# extra_allowed_tools = [] # claude only: Claude Code allow rules appended to the built-in --allowedTools
 # command = ["claude", "-p", ...]   # legacy override; cannot combine with pi/agy/live-readonly
 
 [watches]                 # declarative per-bead watches (docs/watches.md)

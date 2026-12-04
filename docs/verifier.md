@@ -121,6 +121,37 @@ allow_mcp = ["victorialogs/query", "victoriametrics/query"]
 mcp_config = "~/.config/quartermaster/verifier-mcp.json"
 ```
 
+### Extra Claude allow rules: `extra_allowed_tools`
+
+The `claude` verifier runs with `--setting-sources ""`, so allow rules in your
+local Claude Code settings never reach it. To give it a tool or command the
+built-in rules leave out (a site-specific read-only wrapper, say), list Claude
+Code permission rules in `extra_allowed_tools`. Quartermaster appends them to
+the built-in verifier's `--allowedTools`, in `strict` or `live-readonly` mode,
+so the rest of the invocation keeps tracking upgrades. Copying the default into
+`command = [...]` would freeze it instead.
+
+```toml
+[verifier]
+extra_allowed_tools = ["Bash(newsagent-ro-psql:*)", "Bash(gt pr view:*)"]
+```
+
+With only this key set, the verifier argv is exactly the default one with these
+entries added to the end of `--allowedTools`. Entries are not run through the
+`allow_commands` read-only validator. You are vouching that each one is
+read-only, so prefer narrow `Bash(<cmd> <subcommand>:*)` prefixes. Quartermaster
+still refuses these at config load:
+
+- write tools (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`)
+- unrestricted `Bash`, `Bash(*)` or `Bash(:*)`
+- shells and interpreters (`Bash(bash:*)`, `Bash(python3 …)`, and so on)
+- more than one rule per entry
+- `backend = "agy"`/`"pi"`, or a custom `command`
+
+In `live-readonly` mode, or with any `deny_*` key set, the built-in
+`--disallowedTools` denies still win over these entries. The plain default
+invocation has no deny list, so there the validation above is the only check.
+
 ---
 
 ## Fail-closed security boundary
