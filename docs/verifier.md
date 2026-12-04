@@ -15,6 +15,21 @@ observability metrics/logs, you can explicitly opt into **`mode =
 while **failing closed** on all file writes, mutating CLI subcommands,
 non-`GET`/`HEAD` HTTP methods, and credential/secret reads.
 
+### Gitea
+
+Both modes also let the `claude` and `agy` verifiers read Gitea, where `gh`
+and the unauthenticated web API can't see private repositories or their
+Actions runs: `gt pr view|checks|diff|list`, `gt run view|list|jobs`,
+`gt workflow list|view` and `gt issue view|list`, plus
+`quartermaster gitea get <endpoint> [-R OWNER/REPO] [--host URL] [--jq EXPR]
+[--paginate] [--max-pages N]` for any other API read. `gt api` itself can
+write (`-X`, `-f`/`-F`, `--input`), so it stays denied; the wrapper accepts
+only an endpoint and those output flags and always runs `gt api
+--method=GET`. `gt run logs`/`download` (which write files), `--sudo` and
+`~/.config/gitea-cli` (gt's stored credentials) are denied. The prompt tells
+the verifier to use `gt`, not `gh`, for anything not on github.com, naming the
+repository's origin host when it is not GitHub.
+
 ---
 
 ## Supported backends

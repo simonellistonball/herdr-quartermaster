@@ -2014,39 +2014,46 @@ func (c Config) forgeEnabled() bool {
 // (github.com, ssh.github.com, or *.ghe.com). Local paths, file:// URLs, and
 // non-GitHub hosts (GitLab, Bitbucket, Gerrit, etc.) return false.
 func isGitHubRemoteURL(raw string) bool {
+	host := remoteURLHost(raw)
+	return host == "github.com" || host == "ssh.github.com" || (len(host) > len(".ghe.com") && strings.HasSuffix(host, ".ghe.com"))
+}
+
+// remoteURLHost is the lower-cased host of a git remote URL (http, https,
+// ssh, git or SCP-like [user@]host:path), or "" for a local path or anything
+// it can't parse.
+func remoteURLHost(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return false
+		return ""
 	}
 	var host string
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil {
-			return false
+			return ""
 		}
 		switch strings.ToLower(u.Scheme) {
 		case "http", "https", "ssh", "git":
 			host = u.Hostname()
 		default:
-			return false
+			return ""
 		}
 	} else {
 		// SCP-like syntax: [user@]host:path (reject local paths with '/' or '\' before ':').
 		colon := strings.IndexByte(s, ':')
 		if colon <= 0 || colon == len(s)-1 {
-			return false
+			return ""
 		}
 		left := s[:colon]
 		if strings.ContainsAny(left, `/\`) {
-			return false
+			return ""
 		}
 		if at := strings.LastIndexByte(left, '@'); at >= 0 {
 			left = left[at+1:]
 		}
 		host = left
 	}
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return host == "github.com" || host == "ssh.github.com" || (len(host) > len(".ghe.com") && strings.HasSuffix(host, ".ghe.com"))
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
 // repoUsesGitHub reports whether repoDir should use GitHub forge integration:
