@@ -482,6 +482,23 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 			add(style, indent+l)
 		}
 	}
+	// noteBlock lays notes out one after another, a blank line apart once
+	// any of them runs past a line.
+	noteBlock := func(notes []string, style string) {
+		var laid [][]styledLine
+		apart := false
+		for _, n := range notes {
+			l := richLines(n, "  ", style, w)
+			apart = apart || len(l) > 1
+			laid = append(laid, l)
+		}
+		for i, l := range laid {
+			if apart && i > 0 {
+				add("", "")
+			}
+			out = append(out, l...)
+		}
+	}
 	section := func(name string) {
 		add("", "")
 		para(ansiBold, "", name)
@@ -541,10 +558,8 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 		case d.full != nil && strings.TrimSpace(b.Description) == "":
 			add(ansiDim, "  (none)")
 		case d.full != nil:
-			lines := wrap(strings.TrimSpace(b.Description), max(1, w-2))
-			for _, l := range lines[:min(len(lines), descLimit)] {
-				add("", "  "+l)
-			}
+			lines := richLines(b.Description, "  ", "", w)
+			out = append(out, lines[:min(len(lines), descLimit)]...)
 			if more := len(lines) - descLimit; more > 0 {
 				para(ansiDim, "  ", fmt.Sprintf("… %d more lines (b shows all)", more))
 			}
@@ -637,7 +652,7 @@ func detailLinesWithOpts(r boardRow, d *beadDetail, w int, opts detailOpts) []st
 		if len(notes) == 0 {
 			add(ansiDim, "  (none)")
 		} else {
-			para("", "  ", notes[len(notes)-1])
+			noteBlock(notes[len(notes)-1:], "")
 		}
 		if cmd := r.run; cmd != "" {
 			para(ansiRed, "  ", "run: "+cmd+" (p copies)")

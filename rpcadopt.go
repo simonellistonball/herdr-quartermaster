@@ -72,6 +72,9 @@ func rpcParked(id string) bool {
 // Raw Herdr listing is required here: native fallback on a failed Herdr call
 // must not be interpreted as proof that the old TUI owner disappeared.
 func adoptionAgents(h Herdr) ([]Agent, error) {
+	if h.mux != nil {
+		return h.mux.Agents(h.where())
+	}
 	res, err := h.call(callTimeout, "agent", "list")
 	if err != nil {
 		return nil, err
@@ -94,6 +97,9 @@ type adoptionProcessInfo struct {
 }
 
 func adoptionProcesses(h Herdr, pane string) (adoptionProcessInfo, error) {
+	if h.mux != nil {
+		return adoptionProcessInfo{}, errMuxUnsupported("pane process-info")
+	}
 	res, err := h.call(callTimeout, "pane", "process-info", "--pane", pane)
 	var out struct {
 		Info adoptionProcessInfo `json:"process_info"`

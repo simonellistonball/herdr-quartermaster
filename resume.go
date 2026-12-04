@@ -289,6 +289,11 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 		}
 	}
 	args := cfg.workerArgs(kind, cfg.launchBypass(r.Bead, localHost), role, resumeArgs[kind]...)
+	mcpExtra, _, err := cfg.mcpArgs(kind, localHost, r.Bead)
+	if err != nil {
+		return "", err
+	}
+	args = append(args, mcpExtra...)
 	if kind == "pi" {
 		var err error
 		if args, err = cfg.piLaunchForRoleWithSkills(localHost, args, "worker", id, []string{arExt.Path}, []string{arExt.SkillsDir}); err != nil {
@@ -316,7 +321,8 @@ func resumeOne(cfg Config, h Herdr, r Resumable, kind string) (string, error) {
 			return "", fmt.Errorf("open worktree %s: %w", r.Worktree.Branch, err)
 		}
 		pane = opened.PaneID
-		_ = h.TabRename(pane[:strings.LastIndex(pane, ":")]+":t1", shortTitle(r.Bead.Title, 34))
+		h.BeadLabel(pane, id)
+		_ = h.TabRename(firstTab(pane), shortTitle(r.Bead.Title, 34))
 	} else {
 		panes, err := h.Panes(r.Worktree.WorkspaceID)
 		if err != nil {

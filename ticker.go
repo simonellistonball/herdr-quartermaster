@@ -32,6 +32,7 @@ type TickerState struct {
 	Noted            map[string]PR         `json:"noted_prs,omitempty"`   // by URL: linked PRs outside the listings, from the last gh pass
 	LastNudge        time.Time             `json:"last_nudge"`
 	Login            string                `json:"login"`
+	GiteaLogins      map[string]string     `json:"gitea_logins,omitempty"` // by host: the user on each Gitea host (homelab fork)
 	CoordReady       time.Time             `json:"coord_ready"`
 	CoordSeq         int64                 `json:"coord_seq"`
 	GHFailingFor     time.Time             `json:"gh_failing_since"`
@@ -396,6 +397,7 @@ func threadForAt(cfg Config, st TickerState, b Bead, byName map[string]Agent, no
 func threadForAtRaw(cfg Config, st TickerState, b Bead, byName map[string]Agent, now time.Time, auto autonomySnapshot) Thread {
 	th := Thread{Bead: b, Linear: cfg.linearKey(b)}
 	th.Level = auto.beadMark(cfg, b)
+	_, _, th.Gitea = giteaRepo(cfg.repoFor(b))
 	if a, ok := byName[agentName(b.ID)]; ok {
 		th.Agent = &a
 	}
@@ -417,7 +419,11 @@ func threadForAtRaw(cfg Config, st TickerState, b Bead, byName map[string]Agent,
 			pr.Policy = &policy
 			th.PR = &pr
 			th.Checks = summarizeChecksWith(pr.Checks, cfg.IgnoreChecks)
-			th.Reviews = reviewsNotBy(pr.Reviews, st.Login)
+			login := st.Login
+			if host, _, ok := giteaURL(pr.URL); ok {
+				login = st.GiteaLogins[host]
+			}
+			th.Reviews = reviewsNotBy(pr.Reviews, login)
 			th.BotReviews = botReviews(pr.Reviews)
 		}
 		th.Merged = st.MergedPRs[b.ID]
@@ -467,8 +473,18 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 		st.GHFailingFor = time.Time{}
 		return nil, nil
 	}
-	if st.Login == "" {
+	if st.Login == "" && t.cfg.followsGitHub() {
 		st.Login = t.gh.Login()
+	}
+	for _, host := range giteaHosts {
+		if st.GiteaLogins[host] == "" {
+			if l := (Gitea{host}).Login(); l != "" {
+				if st.GiteaLogins == nil {
+					st.GiteaLogins = map[string]string{}
+				}
+				st.GiteaLogins[host] = l
+			}
+		}
 	}
 	mine, failingIn := t.mineRepos(ghRepos)
 	st.GHFailingIn = failingIn
@@ -1116,6 +1132,7 @@ func (t Ticker) reconcileNotify(threads []Thread, milestones []desktopMilestone,
 // only this machine's agents, and remote workers never start with bypass.
 func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 	out := map[string]bool{}
+	cats := mcpCatalogs{}
 	var auto autonomySnapshot
 	haveAuto := false
 	for _, th := range threads {
@@ -1126,7 +1143,8 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 			continue
 		}
 		args := t.cfg.bypassArgs(a.Kind)
-		if len(args) == 0 {
+		checkMCP := t.cfg.MCP.Strict && a.Kind == "claude"
+		if len(args) == 0 && !checkMCP {
 			continue
 		}
 		argv, err := t.herdr.ForegroundArgv(a.PaneID)
@@ -1139,8 +1157,16 @@ func (t Ticker) launchMismatch(threads []Thread) map[string]bool {
 			haveAuto = true
 		}
 		lvl, _ := auto.beadLevel(t.cfg, th.Bead)
-		if launchedWith(argv, args) != (lvl == 9) {
+		if len(args) > 0 && launchedWith(argv, args) != (lvl == 9) {
 			out[a.Name] = true
+		}
+		if checkMCP {
+			// Its MCP servers no longer match its bead's (homelab fork).
+			if diff, err := t.cfg.mcpMismatch(th.Bead, argv, cats); err != nil {
+				t.log.Printf("MCP servers of %s: %v", th.Bead.ID, err)
+			} else if diff {
+				out[a.Name] = true
+			}
 		}
 	}
 	return out
@@ -1180,7 +1206,18 @@ func (t Ticker) relaunch(th Thread, snap *Snapshot, due bool, now time.Time) {
 			return
 		}
 		t.log.Printf("relaunched %s %s bypass args", id, mode)
-		_ = t.beads.Note(id, "quartermaster relaunched the worker "+mode+" its kind's bypass args, to match its autonomy level")
+		note := "quartermaster relaunched the worker " + mode + " its kind's bypass args, to match its autonomy level"
+		if t.cfg.MCP.Strict {
+			if cat, err := t.cfg.mcpCatalogFor(t.cfg.repoFor(th.Bead)); err == nil {
+				want, _ := t.cfg.mcpWant(th.Bead, cat)
+				have := "none"
+				if len(want) > 0 {
+					have = strings.Join(want, ", ")
+				}
+				note += " and its bead's MCP servers (now " + have + ")"
+			}
+		}
+		_ = t.beads.Note(id, note)
 	case due && deliverable(*snap, now, t.cfg.idle()):
 		if err := t.herdr.Prompt(th.Agent.PaneID, "/exit"); err != nil {
 			t.log.Printf("relaunch %s: exit: %v", id, err)

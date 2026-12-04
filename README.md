@@ -129,6 +129,8 @@ To swap a long-running coordinator for a fresh one, have it run `quartermaster c
 
 ## Documentation
 
+**Homelab fork:** what this fork adds on top of upstream (Gitea, MCP sets, slots, hc) is in [docs/homelab-fork.md](docs/homelab-fork.md).
+
 ### Getting started & core workflow
 - [Quickstart](docs/quickstart.md) — 5-minute install, guided `configure`, minimal 5-line config, macOS & Linux support.
 - [How it works & walkthrough](docs/how-it-works.md) — Thread lifecycle, verifier overview, inbox events, all features in detail, and "A day with quartermaster".

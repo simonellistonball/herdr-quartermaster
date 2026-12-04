@@ -326,11 +326,21 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	if err, ok := unreachable[host]; ok && host != localHost {
 		return "", fmt.Errorf("%s: unreachable: %w", host, err)
 	}
+	if err := cfg.checkSlots(host, listed[host]); err != nil {
+		return "", err
+	}
 	roleInstr, err := loadRoleInstructions(role)
 	if err != nil {
 		return "", err
 	}
 	args := cfg.workerArgs(kind, cfg.launchBypass(b, host), role)
+	// Before the worktree and the claim, so a bead wanting an unknown MCP
+	// server leaves nothing behind.
+	mcpExtra, mcpHave, err := cfg.mcpArgs(kind, host, b)
+	if err != nil {
+		return "", err
+	}
+	args = append(args, mcpExtra...)
 	if kind == "pi" {
 		// Before the worktree/role dir and the claim, so a model pi can't run
 		// leaves nothing behind.
@@ -415,11 +425,20 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 			}
 		}
 	}
-	tab := opened.PaneID[:strings.LastIndex(opened.PaneID, ":")] + ":t1"
+	hh.BeadLabel(opened.PaneID, id)
+	tab := firstTab(opened.PaneID)
 	_ = hh.TabRename(tab, shortTitle(b.Title, 34))
 	// The brief says how to check the level, so an older notice is moot.
 	_ = os.Remove(noticePath(host, name))
 	text := briefForRoleWithForge(b, role, branch, workdir, repoRef, cfg.linearKey(b), readInstructions(), roleInstr, cfg.repoUsesGitHub(cfg.repoFor(b)))
+	if mcpExtra != nil {
+		if cat, err := cfg.mcpCatalogFor(cfg.repoFor(b)); err == nil {
+			text += mcpBrief(id, mcpHave, cat)
+		}
+	}
+	if _, _, ok := giteaRepo(cfg.repoFor(b)); ok {
+		text = giteaCommands(text)
+	}
 	if auto != "" {
 		// The step is done once the worktree/role workspace is up; a failed
 		// brief still leaves the dispatch on record.
@@ -514,10 +533,14 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 	if b.Status != StatusClosed && !force {
 		return "", fmt.Errorf("%s is %s; close it first or pass --force", id, b.Status)
 	}
+	var worker *Agent
 	if agents, err := h.Agents(); err == nil {
-		for _, a := range agents {
-			if a.Name == agentName(id) && a.Status == "working" && !force {
-				return "", fmt.Errorf("%s's agent is still working", id)
+		for i, a := range agents {
+			if a.Name == agentName(id) {
+				if a.Status == "working" && !force {
+					return "", fmt.Errorf("%s's agent is still working", id)
+				}
+				worker = &agents[i]
 			}
 		}
 	}
@@ -545,6 +568,14 @@ func resolve(cfg Config, h Herdr, id string, force bool) (string, error) {
 	}
 	if filepath.Clean(target.Path) == filepath.Clean(repo) {
 		return "", fmt.Errorf("refusing to remove the main checkout %s", target.Path)
+	}
+	// On hc a worker is a terminal of its own, not a pane of the worktree's
+	// workspace: removing the worktree would leave it running in a deleted
+	// folder, so end it first (as park does).
+	if h.mux != nil && worker != nil {
+		if err := h.Park(*worker); err != nil {
+			return "", fmt.Errorf("end %s's agent: %w", id, err)
+		}
 	}
 	if target.WorkspaceID != "" {
 		if err := h.WorktreeRemove(target.WorkspaceID, force); err != nil {
@@ -618,6 +649,10 @@ func gitWorktreeRemove(repo, path string, force bool) []string {
 }
 
 func merged(repo, branch string) bool {
+	if _, _, ok := giteaRepo(repo); ok {
+		heads, err := GH{repo: repo}.MergedHeads()
+		return err == nil && heads[branch]
+	}
 	out, err := GH{repo: repo}.run("pr", "list", "--head", branch, "--state", "merged", "--json", "number", "--jq", "length")
 	return err == nil && strings.TrimSpace(string(out)) != "0"
 }
@@ -711,7 +746,7 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 		return "", err
 	}
 	for _, f := range []string{"AGENTS.md", "CLAUDE.md"} {
-		if err := os.WriteFile(filepath.Join(home, f), []byte(coordinatorGuide(cfg)), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(home, f), []byte(coordinatorGuide(cfg)+mcpGuide(cfg)), 0o644); err != nil {
 			return "", err
 		}
 	}
@@ -723,6 +758,11 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 	first := "Run `quartermaster context` and give me a short status: what needs me, what's in review, what's ready to start."
 	first = withCoordinatorHandoff(cfg, first)
 	args := cfg.coordinatorArgs(kind)
+	mcpExtra, err := cfg.coordinatorMCPArgs(kind)
+	if err != nil {
+		return "", err
+	}
+	args = append(args, mcpExtra...)
 	if kind == "pi" {
 		if args, err = cfg.piLaunch(localHost, args, "coordinator", ""); err != nil {
 			return "", err

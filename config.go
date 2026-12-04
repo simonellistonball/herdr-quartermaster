@@ -103,6 +103,13 @@ type Config struct {
 	// always talks to it, whichever server's plugin startup launched it.
 	HerdrSocket string `toml:"herdr_socket"`
 
+	// GiteaHosts are hosts followed as Gitea, through gitea_cli's api
+	// command, for repositories whose origin is on one (homelab fork). Empty
+	// takes the host of $GITEA_HOST, when set.
+	GiteaHosts []string `toml:"gitea_hosts"`
+	// GiteaCLI is the Gitea CLI, logged in to every gitea_hosts host; "gt".
+	GiteaCLI string `toml:"gitea_cli"`
+
 	// Repos are named repositories a bead selects with a repo:<name> label;
 	// Repo is the default.
 	Repos map[string]string `toml:"repos"`
@@ -141,6 +148,12 @@ type Config struct {
 	// docs/design/autonomy-dial.md. It also decides what auto_close and
 	// auto_resolve did: the ticker closes and resolves at level 3 and above.
 	Autonomy AutonomyConfig `toml:"autonomy"`
+
+	// MCP chooses each claude session's MCP servers (homelab fork; mcp.go).
+	MCP MCPConfig `toml:"mcp"`
+
+	// Mux picks the terminal multiplexer: herdr or hc (homelab fork; mux.go).
+	Mux MuxConfig `toml:"mux"`
 
 	// Verifier checks in-scope beads before `quartermaster close` closes
 	// them; see accept.go.
@@ -1813,6 +1826,14 @@ func loadConfig() (Config, error) {
 	for name, path := range cfg.Repos {
 		cfg.Repos[name] = expandHome(path)
 	}
+	if len(cfg.GiteaHosts) == 0 {
+		cfg.GiteaHosts = giteaHostsFromEnv()
+	}
+	setGiteaHosts(cfg.GiteaHosts, cfg.GiteaCLI)
+	if err := cfg.Mux.validate(); err != nil {
+		return cfg, err
+	}
+	setMux(cfg.Mux)
 	for name, role := range cfg.Roles {
 		if role.InstructionsFile != "" {
 			role.InstructionsFile = expandHome(role.InstructionsFile)
@@ -1953,6 +1974,17 @@ func (c Config) repoFor(b Bead) string {
 
 // allRepos is every repository quartermaster follows, for passes that are not about
 // one bead (PR listing, worktree sweeps).
+// followsGitHub is whether any followed repository is off Gitea, so gh is
+// worth asking for the user's login.
+func (c Config) followsGitHub() bool {
+	for _, r := range c.allRepos() {
+		if _, _, ok := giteaRepo(r); !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (c Config) allRepos() []string {
 	repos := []string{filepath.Clean(c.Repo)}
 	for _, name := range slices.Sorted(maps.Keys(c.Repos)) {
@@ -1969,9 +2001,9 @@ func (c Config) allRepos() []string {
 // coordinator sees no agents.
 func (c Config) coordSocket() string {
 	if c.HerdrSocket != "" {
-		return c.HerdrSocket
+		return muxCoordSocket(c.HerdrSocket)
 	}
-	return defaultHerdrSocket()
+	return muxCoordSocket(defaultHerdrSocket())
 }
 
 const (
@@ -2070,6 +2102,10 @@ func (c Config) repoUsesGitHub(repoDir string) bool {
 		dir := strings.TrimSpace(expandHome(repoDir))
 		if dir == "" {
 			return false
+		}
+		// Homelab fork: a Gitea repo is followed too, through gt (gitea.go).
+		if _, _, ok := giteaRepo(dir); ok {
+			return true
 		}
 		out, err := gitRun(dir, "remote", "get-url", "origin")
 		if err != nil {

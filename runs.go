@@ -81,6 +81,9 @@ func NotedRuns(notes string) []string {
 }
 
 func (g GH) RunView(repo, id string) (Run, error) {
+	if r, ok, err := giteaRunView(repo, id); ok {
+		return r, err
+	}
 	if hc := g.httpClient(); hc != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), ghHTTPTimeout)
 		defer cancel()
@@ -181,7 +184,7 @@ func nextRunsAt(prev map[string][]Run, prevBackoff map[string]RunBackoff, active
 			refs = append(refs, ref{
 				bead: b.ID,
 				url:  u,
-				repo: m[1],
+				repo: runRepo(u, m[1]),
 				id:   m[2],
 				key:  runBackoffKey(m[1], m[2]),
 				old:  old,
