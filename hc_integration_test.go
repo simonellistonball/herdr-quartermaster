@@ -151,7 +151,7 @@ func TestHCIntegration(t *testing.T) {
 	t.Setenv("QUARTERMASTER_MUX", "hc")
 	defer setMux(muxConfig)
 	setMux(MuxConfig{})
-	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do the thing","status":"in_progress","assignee":"claude"}]`)
+	t.Setenv("FAKE_BEAD", `[{"id":"b-1","title":"Do the thing","status":"in_progress","assignee":"claude","labels":["next"]}]`)
 
 	cfg := defaultConfig()
 	cfg.Repo = gitInit(t)
