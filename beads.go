@@ -439,6 +439,33 @@ func (b Beads) Claim(id string) error {
 	return err
 }
 
+// closeActor is the actor to close bead as. Dispatch claims a bead as the
+// agent kind it starts (Beads{actor: kind}), but the worker's pane may carry
+// its own BEADS_ACTOR (a workspace or pane name), and bd refuses to close a
+// bead whose assignee is someone else. When the assignee is one of the kinds
+// dispatch claims as, the close is quartermaster finishing its own claim, so
+// it runs as that actor; whoever asked has already passed the dial's check.
+// Any other claim (a person, another tool) keeps bd's guard.
+func closeActor(bead Bead) string {
+	if validKinds[bead.Assignee] {
+		return bead.Assignee
+	}
+	return ""
+}
+
+// CloseClaimed closes bead with reason, as the dispatch actor that claimed it
+// when there is one (see closeActor).
+func (b Beads) CloseClaimed(bead Bead, reason string) error {
+	if a := closeActor(bead); a != "" {
+		b.actor = a
+	}
+	_, err := b.run("close", bead.ID, "--reason", reason)
+	if err == nil {
+		invalidateBeadsCache(b.resolvedDir())
+	}
+	return err
+}
+
 func (b Beads) SetStatus(id, status string) error {
 	_, err := b.run("update", id, "--status", status)
 	if err == nil {

@@ -91,7 +91,7 @@ type verifyEnv struct {
 	// laterPass is a successful run of the failed run's workflow started after it.
 	runView   func(url string) (Run, error)
 	laterPass func(r Run) (Run, bool, error)
-	close     func(id, reason string) error
+	close     func(b Bead, reason string) error
 	note      func(id, text string) error
 	event     func(Event) error
 }
@@ -145,12 +145,9 @@ func liveVerifyEnv(cfg Config, h Herdr) verifyEnv {
 			return gh.RunView(m[1], m[2])
 		},
 		laterPass: gh.LaterPass,
-		close: func(id, reason string) error {
-			_, err := Beads{}.run("close", id, "--reason", reason)
-			return err
-		},
-		note:  Beads{}.Note,
-		event: writeEvent,
+		close:     Beads{}.CloseClaimed,
+		note:      Beads{}.Note,
+		event:     writeEvent,
 	}
 }
 
@@ -462,7 +459,7 @@ func applyVerdict(env verifyEnv, v verdict, now time.Time) error {
 			return err
 		}
 		reason := "quartermaster verify: already done. " + v.summary()
-		if err := env.close(v.Bead.ID, reason); err != nil {
+		if err := env.close(v.Bead, reason); err != nil {
 			return err
 		}
 		return env.event(Event{Bead: v.Bead.ID, Kind: EventAutoClosed, Summary: "closed as already done: " + v.summary(), At: now})

@@ -2460,7 +2460,7 @@ func parseVerdict(out string) (verifierResult, error) {
 // closeEnv is everything `quartermaster close` reads or changes.
 type closeEnv struct {
 	show      func(id string) (Bead, error)
-	close     func(id, reason string) error
+	close     func(b Bead, reason string) error
 	note      func(id, text string) error
 	setStatus func(id, status string) error
 	setLabel  func(id, label string, on bool) error
@@ -2480,7 +2480,7 @@ func liveCloseEnv(cfg Config) closeEnv {
 	bd := Beads{}
 	return closeEnv{
 		show:                   bd.Show,
-		close:                  func(id, reason string) error { _, err := bd.run("close", id, "--reason", reason); return err },
+		close:                  bd.CloseClaimed,
 		note:                   bd.Note,
 		setStatus:              bd.SetStatus,
 		setLabel:               bd.SetLabel,
@@ -2684,7 +2684,7 @@ func closeBead(cfg Config, env closeEnv, id, reason, by string, w io.Writer) err
 			return err
 		}
 	}
-	if err := env.close(id, reason); err != nil {
+	if err := env.close(b, reason); err != nil {
 		return err
 	}
 	if prefix != "" {

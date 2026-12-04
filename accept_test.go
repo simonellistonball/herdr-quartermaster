@@ -384,7 +384,7 @@ func (f *fakeClose) env() closeEnv {
 	now := time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC)
 	return closeEnv{
 		show:      func(string) (Bead, error) { return f.bead, nil },
-		close:     func(_, reason string) error { f.closed = reason; return nil },
+		close:     func(_ Bead, reason string) error { f.closed = reason; return nil },
 		note:      func(_, text string) error { f.notes = append(f.notes, text); return nil },
 		setStatus: func(_, s string) error { f.status = s; return nil },
 		setLabel: func(_, l string, on bool) error {
