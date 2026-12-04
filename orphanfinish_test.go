@@ -93,7 +93,8 @@ func (f *fakeOrphanEnv) env() orphanFinishEnv {
 			}
 			return allow(b.ID, by, action, classHousekeeping, f.level, "")
 		},
-		closeBead: func(id, reason string) error {
+		closeBead: func(cb Bead, reason string) error {
+			id := cb.ID
 			if f.closeErr != nil {
 				return f.closeErr
 			}

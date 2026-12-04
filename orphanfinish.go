@@ -107,7 +107,7 @@ type orphanFinishEnv struct {
 	runView       func(repo, id string) (Run, error)
 	canCloseLevel func(b Bead) bool
 	enforce       func(b Bead, action, by string) (string, error)
-	closeBead     func(id, reason string) error
+	closeBead     func(b Bead, reason string) error
 	note          func(id, text string) error
 	resolve       func(id string) (string, error)
 	event         func(Event) error
@@ -131,11 +131,8 @@ func (t Ticker) liveOrphanFinishEnv() orphanFinishEnv {
 		enforce: func(b Bead, action, by string) (string, error) {
 			return t.cfg.enforce(b, action, by)
 		},
-		closeBead: func(id, reason string) error {
-			_, err := t.beads.run("close", id, "--reason", reason)
-			return err
-		},
-		note: t.beads.Note,
+		closeBead: t.beads.CloseClaimed,
+		note:      t.beads.Note,
 		resolve: func(id string) (string, error) {
 			return resolve(t.cfg, t.herdr, id, false)
 		},
@@ -751,7 +748,7 @@ func orphanFinishPass(cfg Config, env orphanFinishEnv, st *TickerState, all []Be
 			}
 
 			reason := fmt.Sprintf("orphan finisher: %s merged; work ended at its PR with no live agent", formatOrphanPR(c.PR))
-			if err := env.closeBead(id, reason); err != nil {
+			if err := env.closeBead(c.Bead, reason); err != nil {
 				summary := orphanFinishSummary(c, "auto-close failed: "+err.Error())
 				st.Orphans[id] = OrphanMark{Key: c.Key, Action: orphanActionCloseFailed, At: now, Error: err.Error()}
 				if env.event != nil {

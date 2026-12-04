@@ -649,7 +649,7 @@ func TestAutoresearchCleanDiffCloseAndShimGates(t *testing.T) {
 			verified = true
 			return `VERDICT {"verdict":"pass","criteria":[{"criterion":"ok","pass":true,"evidence":"verified"}]}`, nil
 		},
-		close:     func(id, reason string) error { closed = true; return nil },
+		close:     func(Bead, string) error { closed = true; return nil },
 		note:      func(id, text string) error { return nil },
 		setStatus: func(id, status string) error { return nil },
 		setLabel: func(id, label string, on bool) error {

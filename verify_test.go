@@ -126,8 +126,8 @@ func (f *fakeVerify) env() verifyEnv {
 			}
 			return Run{}, false, nil
 		},
-		close: func(id, reason string) error {
-			f.closedN = append(f.closedN, id+": "+reason)
+		close: func(b Bead, reason string) error {
+			f.closedN = append(f.closedN, b.ID+": "+reason)
 			return nil
 		},
 		note: func(id, text string) error {

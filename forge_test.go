@@ -679,7 +679,7 @@ func TestOrphanFinishSkipsGitHubWhenForgeDisabled(t *testing.T) {
 					runCalls++
 					return Run{}, errors.New("gh must not be called")
 				},
-				closeBead: func(string, string) error {
+				closeBead: func(Bead, string) error {
 					closeCalls++
 					return nil
 				},
@@ -754,7 +754,7 @@ func TestAcceptCloseAndVerifierPromptWithoutGitHub(t *testing.T) {
 			closed := false
 			env := closeEnv{
 				show:      func(string) (Bead, error) { return b, nil },
-				close:     func(string, string) error { closed = true; return nil },
+				close:     func(Bead, string) error { closed = true; return nil },
 				note:      func(string, string) error { return nil },
 				setStatus: func(string, string) error { return nil },
 				setLabel:  func(string, string, bool) error { return nil },
@@ -835,8 +835,8 @@ func TestOrphanFinishAutoMixedRepos(t *testing.T) {
 		agents:        func() ([]Agent, bool, error) { return nil, true, nil },
 		canCloseLevel: func(Bead) bool { return true },
 		enforce:       func(Bead, string, string) (string, error) { return "AUTO: [ticker L4 C3]", nil },
-		closeBead: func(id, _ string) error {
-			closed = append(closed, id)
+		closeBead: func(b Bead, _ string) error {
+			closed = append(closed, b.ID)
 			return nil
 		},
 		note: func(string, string) error { return nil },
