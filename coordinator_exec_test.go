@@ -395,6 +395,17 @@ func (h *execHarness) deliveries(id string) int {
 	return n
 }
 
+// recoveryNotices is every recovery notice offered to pi, in order.
+func (h *execHarness) recoveryNotices() []string {
+	var out []string
+	for _, p := range h.prompts() {
+		if strings.HasPrefix(p, coordinatorExecRecoveryTag) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (h *execHarness) launches() [][]string {
 	var out [][]string
 	for _, r := range h.records() {
@@ -416,6 +427,15 @@ func (h *execHarness) terminalHooks() []Delegation {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.terminal)
+}
+
+// execSettled reports that nothing is in flight to pi and pi is idle. The
+// fake pi logs a prompt before it answers, so a prompt seen in the log and
+// then execSettled means pi's answer to it has been taken in.
+func execSettled(t *testing.T) bool {
+	t.Helper()
+	st := execStatus(t)
+	return st.InFlight == "" && !st.Busy
 }
 
 func execEventually(t *testing.T, what string, ok func() bool) {
@@ -706,7 +726,11 @@ func TestCoordinatorExecRefusedDeliveryRetriesThenBlocks(t *testing.T) {
 	h.start()
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "pi will REJECT this"})
 	mustEnqueue(t, d)
-	execEventually(t, "the refused delegation ends blocked", func() bool { return delegationState(t, d.ID) == DelegationBlocked })
+	// ReplyDelegation records blocked, runs the hook, then records notified.
+	execEventually(t, "the refused delegation ends blocked and notified", func() bool {
+		got, _ := GetDelegation(d.ID)
+		return got.State == DelegationBlocked && got.Notified
+	})
 	got, _ := GetDelegation(d.ID)
 	if got.Error != "fixture refusal" || !got.Notified || got.Canceled || got.Summary != fmt.Sprintf("pi refused the delegation %d times", coordinatorExecMaxRefusals) {
 		t.Fatalf("blocked delegation = %+v", got)
@@ -730,7 +754,12 @@ func TestCoordinatorExecTransientRefusalRecovers(t *testing.T) {
 	h.start()
 	d := mustCreateDelegation(t, DelegationRequest{Goal: "pi is FLAKY at first (compacting)"})
 	mustEnqueue(t, d)
-	execEventually(t, "the third offer is accepted", func() bool { return delegationState(t, d.ID) == DelegationRunning })
+	// applyReceipt marks the delegation running before it records the
+	// receipt applied, so wait for the receipt, not the state.
+	execEventually(t, "the third offer is accepted and applied", func() bool {
+		r, _ := loadCoordinatorExecReceipt(d.ID)
+		return r.Applied && delegationState(t, d.ID) == DelegationRunning
+	})
 	if r, _ := loadCoordinatorExecReceipt(d.ID); r.Refusals != 2 || r.State != execReceiptAccepted || !r.Applied {
 		t.Fatalf("receipt = %+v", r)
 	}
@@ -1021,21 +1050,17 @@ func TestCoordinatorExecRestartAfterPiCrash(t *testing.T) {
 	if argv := strings.Join(h.launches()[1], " "); !strings.Contains(argv, "--mode rpc --session "+session) {
 		t.Fatalf("restart argv = %q, want the saved session", argv)
 	}
+	// reconcile settles the receipt before the deliverer sends the notice,
+	// so wait for the notice itself to be answered.
 	execEventually(t, "the saved prompt counts as delivered and the model hears about open work", func() bool {
 		r, _ := loadCoordinatorExecReceipt(persisted.ID)
 		return r.State == execReceiptAccepted && r.Disposition == "recovered" && r.Applied &&
-			delegationState(t, persisted.ID) == DelegationRunning && !execStatus(t).Busy
+			delegationState(t, persisted.ID) == DelegationRunning && len(h.recoveryNotices()) > 0 && execSettled(t)
 	})
 	if n := h.deliveries(persisted.ID); n != 1 {
 		t.Fatalf("saved prompt sent %d times, want never again", n)
 	}
-	var notices []string
-	for _, p := range h.prompts() {
-		if strings.HasPrefix(p, coordinatorExecRecoveryTag) {
-			notices = append(notices, p)
-		}
-	}
-	if len(notices) != 1 || !strings.Contains(notices[0], routine.ID) || !strings.Contains(notices[0], persisted.ID+" (bead b-2)") {
+	if notices := h.recoveryNotices(); len(notices) != 1 || !strings.Contains(notices[0], routine.ID) || !strings.Contains(notices[0], persisted.ID+" (bead b-2)") {
 		t.Fatalf("recovery notices = %q", notices)
 	}
 
@@ -1132,20 +1157,15 @@ func TestCoordinatorExecFreshSessionSettlesAgainstThePreviousOne(t *testing.T) {
 	if st.SessionFile == old || st.SessionFile == "" {
 		t.Fatalf("fresh session = %q, old %q", st.SessionFile, old)
 	}
-	execEventually(t, "the delegation is recovered, not resent", func() bool {
+	execEventually(t, "the delegation is recovered, not resent, and announced", func() bool {
 		r, _ := loadCoordinatorExecReceipt(d.ID)
-		return r.Disposition == "recovered" && r.Applied && !execStatus(t).Busy
+		return r.Disposition == "recovered" && r.Applied && len(h.recoveryNotices()) > 0 && execSettled(t)
 	})
 	if n := h.deliveries(d.ID); n != 1 {
 		t.Fatalf("delivered %d times; the old session already held it", n)
 	}
-	var notice string
-	for _, p := range h.prompts() {
-		if strings.HasPrefix(p, coordinatorExecRecoveryTag) {
-			notice = p
-		}
-	}
-	if !strings.Contains(notice, "    CRASH-AFTER saved in the old session\n    with a second line") {
+	notices := h.recoveryNotices()
+	if notice := notices[len(notices)-1]; !strings.Contains(notice, "    CRASH-AFTER saved in the old session\n    with a second line") {
 		t.Fatalf("the fresh session's recovery notice lacks the whole goal: %q", notice)
 	}
 }
