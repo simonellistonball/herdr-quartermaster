@@ -1950,7 +1950,11 @@ func stopCoordinatorExec(wait time.Duration) error {
 	}
 	deadline := time.Now().Add(wait)
 	for {
-		if m, err := loadCoordinatorExecMeta(); err == nil && coordinatorExecGone(before, m) {
+		// exec.json reads stopped a moment before the supervisor lets go of
+		// its lease; it is gone once the lease is free too, unless another
+		// supervisor has started since and holds it.
+		if m, err := loadCoordinatorExecMeta(); err == nil && coordinatorExecGone(before, m) &&
+			((before.Generation != "" && m.Generation != before.Generation) || !coordinatorExecLeaseHeld()) {
 			return nil
 		}
 		if time.Now().After(deadline) {
