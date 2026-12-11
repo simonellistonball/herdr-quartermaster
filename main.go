@@ -184,6 +184,13 @@ Usage:
                                                        ($QUARTERMASTER_EXEC_SOCKET): checked unless approved, then
                                                        run step by step; exit 0 only when every step is done
   quartermaster plan resume <digest>                   the executor continues a stopped plan (after the operator approves it)
+  quartermaster review approve <bead> --pr URL --head SHA --by coordinator [--reason R]
+                                                       record the coordinator's approval of the PR at exactly that
+                                                       head (needs the bead's level to reach a merge); on a base
+                                                       branch that requires no review it stands in for an
+                                                       independent review; a new head voids it
+  quartermaster review check <bead> --pr URL --head SHA
+                                                       exit 0 only when a coordinator approval of that head holds
   quartermaster card ask <bead> (--file F | --question Q --option A --option B --class N [...])
                                                        write a structured question card, mirror QUESTION:/OPTIONS:/CLASS:, set needs_me
   quartermaster card milestone <bead> --phase P --summary S [--status info|ok|warn|blocked] [...]

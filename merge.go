@@ -17,7 +17,8 @@ import (
 // between the check and the act. That compare-and-swap makes them retry-safe.
 // Direct merges probe for the PR merged at that head; auto-merge keeps native
 // --auto where GitHub requires an approving review on the base branch (refusing
-// it where no review is required) and probes for auto-merge on or merged there.
+// it where no review is required, unless the coordinator approved this head
+// and the PR is ready to merge now) and probes for auto-merge on or merged there.
 
 // errUnmet is a precondition that doesn't hold yet, such as checks still
 // running: the step fails cleanly, and a later run of the same plan can pass.
@@ -56,7 +57,8 @@ func (m mergeRunner) view(ctx context.Context, s Step) (PR, string, error) {
 
 // pre requires task policy and live current-head evidence before merging.
 // Direct merges always require a fresh independent approval of the exact head
-// and complete resolved threads. Auto-merge requests keep native --auto where
+// (or, where the base branch requires no review, the coordinator's recorded
+// approval of it) and complete resolved threads. Auto-merge requests keep native --auto where
 // GitHub enforces an approving review on the base branch, and refuse --auto
 // where no approving review is required (or where an already-APPROVED PR fails
 // the current-head review/thread gate).
@@ -97,8 +99,12 @@ func (m mergeRunner) pre(ctx context.Context, s Step) error {
 			}
 			return fmt.Errorf("%w: %s: %s", errUnmet, url, why)
 		}
-		if !requiresGitHubReview(&pr) {
-			return fmt.Errorf("%w: %s: base branch requires no approving review; refusing native --auto", errUnmet, url)
+		if !requiresGitHubReview(&pr) && !headApproved(&pr) {
+			why := "no coordinator approval of this head"
+			if pr.Policy.HeadApprovalWhy != "" {
+				why = pr.Policy.HeadApprovalWhy
+			}
+			return fmt.Errorf("%w: %s: base branch requires no approving review; refusing native --auto (%s)", errUnmet, url, why)
 		}
 	}
 	q, aliases := gatesQuery([]PR{pr})
@@ -123,6 +129,15 @@ func (m mergeRunner) pre(ctx context.Context, s Step) error {
 		if pr.Gate.Author == "" || pr.Gate.Viewer == "" || !strings.EqualFold(pr.Gate.Author, pr.Gate.Viewer) {
 			return fmt.Errorf("%w: %s: PR is not owned by the authenticated user", errUnmet, url)
 		}
+		// On a base branch that requires no review, --auto merges at once:
+		// the coordinator's approval of this head allows it only on a PR
+		// that is ready to merge right now, as a direct merge would be.
+		if !requiresGitHubReview(&pr) {
+			if !readyToMerge(&pr, c) {
+				return fmt.Errorf("%w: %s: %s", errUnmet, url, strings.Join(append(mergeBlockers(&pr), notReadyIf(pr, c)...), "; "))
+			}
+			return nil
+		}
 		// If GitHub already considers the PR approved, arming --auto could
 		// merge immediately (or as soon as checks finish): enforce the full
 		// current-head approval and thread gate.
@@ -137,6 +152,14 @@ func (m mergeRunner) pre(ctx context.Context, s Step) error {
 		return fmt.Errorf("%w: %s: %s", errUnmet, url, strings.Join(mergeBlockers(&pr), "; "))
 	}
 	return nil
+}
+
+// notReadyIf says why a PR isn't mergeable yet, or nothing when it is.
+func notReadyIf(pr PR, c Checks) []string {
+	if mergeable(&pr, c) {
+		return nil
+	}
+	return []string{notReady(pr, c)}
 }
 
 // notReady says why a PR isn't mergeable yet.

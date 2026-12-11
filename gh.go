@@ -417,8 +417,12 @@ func mergeBlockers(pr *PR) []string {
 	if g.ReviewProblem != "" {
 		out = append(out, g.ReviewProblem)
 	}
-	if !freshApproval(g.Reviews, g) {
-		out = append(out, "missing or stale current-head approval")
+	if !freshApproval(g.Reviews, g) && !headApproved(pr) {
+		why := "missing or stale current-head approval"
+		if pr.Policy != nil && pr.Policy.HeadApprovalWhy != "" {
+			why += ": no independent review of this head, and " + pr.Policy.HeadApprovalWhy
+		}
+		out = append(out, why)
 	}
 	for _, r := range latestOpinions(g.Reviews) {
 		if r.State == "CHANGES_REQUESTED" {

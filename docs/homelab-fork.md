@@ -37,6 +37,26 @@ flags gt lacks become the API calls behind them (`--match-head-commit` is a
 `POST .../pulls/<n>/merge` with `head_commit_id`, `--disable-auto` a
 `DELETE .../pulls/<n>/merge`).
 
+A base branch that requires no approving review (common on Gitea) would
+otherwise leave every merge to the operator, because the merge gate wants an
+independent current-head review. The coordinator's approval stands in for it:
+`quartermaster review approve <bead> --pr <url> --head <sha> --by coordinator`
+records it in quartermaster's journal, pinned to that head (the bead gets a
+`REVIEW APPROVED:` note as a mirror; a note alone never counts), and the worker
+merges at that head once `quartermaster review check` passes. A new head voids
+it. It waives only the independent review: checks, threads, ownership and the
+dial still apply. The journal is on the coordinator's host, so a worker on
+another host finds no approval and leaves the merge to the operator.
+`review approve` refuses a worker session (`QUARTERMASTER_BEAD` on it or any
+ancestor process, read from Linux `/proc`; where the tree can't be read, as on
+macOS, it refuses outright) and always runs the bead's merge check, even `--by`
+the operator. That stops mistakes and casual misuse, not a worker on the same
+Unix account that sets out to forge a record: detaching from its process tree
+(`setsid`, `systemd-run --user`, `at`) or appending to the journal takes one
+command. A real boundary needs an identity
+the worker doesn't hold, such as the coordinator reviewing through its own forge
+account.
+
 Where Gitea has no equivalent, quartermaster approximates:
 
 - `reviewDecision` and `mergeStateStatus` come from the PR's reviews, its head's
