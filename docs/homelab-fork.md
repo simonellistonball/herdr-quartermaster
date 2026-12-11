@@ -48,10 +48,12 @@ it. It waives only the independent review: checks, threads, ownership and the
 dial still apply. The journal is on the coordinator's host, so a worker on
 another host finds no approval and leaves the merge to the operator.
 `review approve` refuses a worker session (`QUARTERMASTER_BEAD` on it or any
-ancestor process) and always runs the bead's merge check, even `--by` the
-operator. That stops mistakes and casual misuse, not a determined worker on the
-same Unix account: one that detaches from its process tree, or appends to the
-journal directly, can still forge a record. A real boundary needs an identity
+ancestor process, read from Linux `/proc`; where the tree can't be read, as on
+macOS, it refuses outright) and always runs the bead's merge check, even `--by`
+the operator. That stops mistakes and casual misuse, not a worker on the same
+Unix account that sets out to forge a record: detaching from its process tree
+(`setsid`, `systemd-run --user`, `at`) or appending to the journal takes one
+command. A real boundary needs an identity
 the worker doesn't hold, such as the coordinator reviewing through its own forge
 account.
 

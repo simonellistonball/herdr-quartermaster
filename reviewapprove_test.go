@@ -240,7 +240,7 @@ func fakeHeadApprovalEnv(cfg Config, b *Bead, notes *[]string, recs *[]journalRe
 			return nil
 		},
 		enforce:       func(Bead, string) (string, error) { return "AUTO: [coordinator L4 C4]", nil },
-		workerSession: func() string { return "" },
+		workerSession: func() (string, error) { return "", nil },
 		now:           time.Now,
 		approvals:     func(bead string, _ time.Time) []headApproval { return cfg.headApprovalsFrom(*recs, bead) },
 		record: func(r journalRecord) error {
@@ -290,7 +290,7 @@ func TestHeadApprovalCmd(t *testing.T) {
 		{"short sha", headApprovalOpts{PR: approvedURL, Head: "0123456", By: "coordinator"}, nil, "full 40-character"},
 		{"PR not on bead", headApprovalOpts{PR: "https://github.com/acme/app/pull/56", Head: sha, By: "coordinator"}, nil, "is not noted"},
 		{"any worker session", headApprovalOpts{PR: approvedURL, Head: sha, By: "SEB"}, func(e headApprovalEnv) headApprovalEnv {
-			e.workerSession = func() string { return "some-other-bead" }
+			e.workerSession = func() (string, error) { return "some-other-bead", nil }
 			return e
 		}, "can't record a merge approval"},
 		{"dial refuses", headApprovalOpts{PR: approvedURL, Head: sha, By: "coordinator"}, func(e headApprovalEnv) headApprovalEnv {
@@ -370,19 +370,68 @@ func TestWorkerSessionFromAncestors(t *testing.T) {
 	writeProc(t, root, 30, 20, "PATH=/bin")                                      // env -u'd shell
 	writeProc(t, root, 20, 10, "QUARTERMASTER_BEAD=hub-x", "BEADS_ACTOR=claude") // the worker's agent
 	writeProc(t, root, 10, 1)
-	if got := workerSessionOf(none, root, 30); got != "hub-x" {
-		t.Fatalf("ancestor worker not found: %q", got)
+	ws := func(getenv func(string) string, pid int) (string, error) { return workerSessionOf(getenv, root, pid) }
+	if got, err := ws(none, 30); got != "hub-x" || err != nil {
+		t.Fatalf("ancestor worker not found: %q %v", got, err)
 	}
 	writeProc(t, root, 40, 10, "PATH=/bin") // the coordinator: no worker above
-	if got := workerSessionOf(none, root, 40); got != "" {
-		t.Fatalf("coordinator taken for a worker: %q", got)
+	if got, err := ws(none, 40); got != "" || err != nil {
+		t.Fatalf("coordinator taken for a worker: %q %v", got, err)
 	}
-	if got := workerSessionOf(func(k string) string { return map[string]string{"QUARTERMASTER_BEAD": "hub-y"}[k] }, root, 40); got != "hub-y" {
+	if got, _ := ws(func(k string) string { return map[string]string{"QUARTERMASTER_BEAD": "hub-y"}[k] }, 40); got != "hub-y" {
 		t.Fatalf("own env ignored: %q", got)
 	}
-	writeProc(t, root, 50, 50) // a loop ends rather than spins
-	if got := workerSessionOf(none, root, 50); got != "" {
-		t.Fatalf("loop: %q", got)
+	// A container whose agent is PID 1.
+	root1 := t.TempDir()
+	writeProc(t, root1, 1, 0, "QUARTERMASTER_BEAD=hub-c")
+	writeProc(t, root1, 7, 1, "PATH=/bin")
+	if got, err := workerSessionOf(none, root1, 7); got != "hub-c" || err != nil {
+		t.Fatalf("PID 1 worker missed: %q %v", got, err)
+	}
+	// Fails closed: no /proc (macOS), a loop, a broken stat.
+	for name, c := range map[string]struct {
+		root string
+		pid  int
+	}{"no /proc": {filepath.Join(root, "absent"), 30}, "self loop": {root, 50}, "missing parent": {root, 60}} {
+		if name == "self loop" {
+			writeProc(t, root, 50, 50)
+		}
+		if name == "missing parent" {
+			writeProc(t, root, 60, 999)
+		}
+		if got, err := workerSessionOf(none, c.root, c.pid); err == nil {
+			t.Fatalf("%s: walk didn't fail closed (got %q)", name, got)
+		}
+	}
+}
+
+// An unreadable process tree refuses the approval.
+func TestHeadApprovalRefusesWhenTreeUnreadable(t *testing.T) {
+	cfg := Config{Operator: "SEB"}
+	b := bead(StatusInProgress)
+	b.Notes = "PR: " + approvedURL
+	var notes []string
+	var recs []journalRecord
+	env := fakeHeadApprovalEnv(cfg, &b, &notes, &recs)
+	env.workerSession = func() (string, error) { return "", errors.New("no /proc") }
+	err := headApprovalCmd(cfg, env, "approve", []string{b.ID, "--pr", approvedURL, "--head", sha, "--by", "SEB"}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "can't tell whether this is a worker session") || len(recs)+len(notes) != 0 {
+		t.Fatalf("err %v, recs %d, notes %d", err, len(recs), len(notes))
+	}
+}
+
+// The live wiring walks the real tree: this test process isn't a worker
+// unless the test runs inside one.
+func TestWorkerSessionLive(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("no /proc")
+	}
+	got, err := liveHeadApprovalEnv(Config{}).workerSession()
+	if err != nil {
+		t.Fatalf("live walk: %v", err)
+	}
+	if want := os.Getenv("QUARTERMASTER_BEAD"); want != "" && got == "" {
+		t.Fatalf("worker env %q not seen", want)
 	}
 }
 

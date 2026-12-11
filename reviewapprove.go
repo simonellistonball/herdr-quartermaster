@@ -31,11 +31,13 @@ import (
 // counts for nothing. A new head voids it, as does age past approvalMaxAge.
 // `review approve` refuses a worker session: QUARTERMASTER_BEAD set on the
 // process or on any ancestor, so `env -u` in a worker's shell doesn't hide it.
+// It needs Linux /proc to see ancestors, and refuses where it can't read them.
 // It always runs the bead's merge check on the dial, even for --by the
 // operator, since a claimed name proves nothing. All of this guards against
-// mistakes and casual misuse, not a determined worker running as the same
-// Unix user: one that detaches from its process tree, or appends to the
-// journal itself, can still forge a record. A real boundary needs an identity
+// mistakes and casual misuse, not a worker running as the same Unix user
+// that sets out to forge one: detaching from its process tree takes one
+// command (setsid, systemd-run --user, at), and so does appending to the
+// journal. A real boundary needs an identity
 // the worker doesn't hold, such as the coordinator reviewing through its own
 // forge account.
 
@@ -162,51 +164,59 @@ func headApproved(pr *PR) bool {
 }
 
 // workerSessionOf returns the QUARTERMASTER_BEAD of this process or its
-// nearest ancestor that has one, reading /proc where there is one.
-func workerSessionOf(getenv func(string) string, procRoot string, pid int) string {
+// nearest ancestor that has one, reading /proc. It fails closed: an error
+// when the process tree can't be read to its root (no /proc, as on macOS, an
+// unreadable or unparsable stat, or more than 64 hops), since "no worker
+// found" must mean the walk finished. PID 1 is checked too, for containers
+// whose agent runs as PID 1.
+func workerSessionOf(getenv func(string) string, procRoot string, pid int) (string, error) {
 	if v := getenv("QUARTERMASTER_BEAD"); v != "" {
-		return v
+		return v, nil
 	}
 	for range 64 {
-		if pid <= 1 {
-			return ""
+		if pid < 1 {
+			return "", nil // past the root
 		}
 		dir := filepath.Join(procRoot, strconv.Itoa(pid))
 		if env, err := os.ReadFile(filepath.Join(dir, "environ")); err == nil {
 			for _, kv := range strings.Split(string(env), "\x00") {
 				if v, ok := strings.CutPrefix(kv, "QUARTERMASTER_BEAD="); ok && v != "" {
-					return v
+					return v, nil
 				}
 			}
 		}
+		if pid == 1 {
+			return "", nil
+		}
 		stat, err := os.ReadFile(filepath.Join(dir, "stat"))
 		if err != nil {
-			return ""
+			return "", fmt.Errorf("can't read process %d's parent: %w", pid, err)
 		}
 		// pid (comm) state ppid ...: comm may hold spaces and parentheses.
 		i := strings.LastIndexByte(string(stat), ')')
 		if i < 0 {
-			return ""
+			return "", fmt.Errorf("can't parse /proc/%d/stat", pid)
 		}
 		f := strings.Fields(string(stat[i+1:]))
 		if len(f) < 2 {
-			return ""
+			return "", fmt.Errorf("can't parse /proc/%d/stat", pid)
 		}
 		next, err := strconv.Atoi(f[1])
 		if err != nil || next == pid {
-			return ""
+			return "", fmt.Errorf("can't follow process %d's parent", pid)
 		}
 		pid = next
 	}
-	return ""
+	return "", errors.New("process tree deeper than 64")
 }
 
 type headApprovalEnv struct {
 	show    func(id string) (Bead, error)
 	note    func(id, text string) error
 	enforce func(b Bead, by string) (string, error)
-	// workerSession is the bead of the worker session this runs in, if any.
-	workerSession func() string
+	// workerSession is the bead of the worker session this runs in, if
+	// any; an error when that can't be told.
+	workerSession func() (string, error)
 	now           func() time.Time
 	// approvals reads a bead's recorded approvals; record journals one.
 	approvals func(bead string, now time.Time) []headApproval
@@ -219,7 +229,7 @@ func liveHeadApprovalEnv(cfg Config) headApprovalEnv {
 		show:          bd.Show,
 		note:          bd.Note,
 		enforce:       func(b Bead, by string) (string, error) { return cfg.enforce(b, "merge", by) },
-		workerSession: func() string { return workerSessionOf(os.Getenv, "/proc", os.Getppid()) },
+		workerSession: func() (string, error) { return workerSessionOf(os.Getenv, "/proc", os.Getppid()) },
 		now:           time.Now,
 		approvals:     func(bead string, now time.Time) []headApproval { return loadHeadApprovals(cfg, bead, now) },
 		record:        appendJournal,
@@ -287,8 +297,12 @@ func recordOrCheckHeadApproval(cfg Config, env headApprovalEnv, sub string, pos 
 	if !cfg.headApprovalBy(by) {
 		return fmt.Errorf("--by must be coordinator or %s, not %q", cfg.operatorName(), by)
 	}
-	if w := env.workerSession(); w != "" {
-		return fmt.Errorf("a worker (%s) can't record a merge approval: %s's comes from the coordinator or %s", w, id, cfg.operatorName())
+	worker, err := env.workerSession()
+	if err != nil {
+		return fmt.Errorf("can't tell whether this is a worker session (%v), so no approval is recorded; review approve needs Linux /proc", err)
+	}
+	if worker != "" {
+		return fmt.Errorf("a worker (%s) can't record a merge approval: %s's comes from the coordinator or %s", worker, id, cfg.operatorName())
 	}
 	// The dial runs whoever is named: --by the operator would otherwise skip
 	// it, and anyone can type the operator's name.
