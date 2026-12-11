@@ -3,15 +3,22 @@ package main
 import (
 	"slices"
 	"strings"
+	"time"
 )
 
 // MergePolicy records task permission separately from GitHub requirements and
-// review evidence. There is deliberately no no-review-required waiver: the
-// shared current-head review floor cannot be lowered by a task or repository.
+// review evidence. A task or repository can't lower the current-head review
+// floor; only a coordinator approval of the exact head (HeadApproval, see
+// reviewapprove.go) stands in for the independent review, and only for the
+// review: the forge's own required reviews and checks still apply.
 // This is advisory task scoping, not a security boundary against forged notes.
 type MergePolicy struct {
 	Allowed bool
 	Reason  string
+	// HeadApproval is the head the coordinator approved, when that is the
+	// PR's current head; HeadApprovalWhy says why there is none otherwise.
+	HeadApproval    string
+	HeadApprovalWhy string
 }
 
 func mergeTaskPolicy(cfg Config, b Bead, pr PR, authorized bool) MergePolicy {
@@ -24,7 +31,8 @@ func mergeTaskPolicy(cfg Config, b Bead, pr PR, authorized bool) MergePolicy {
 	if !authorized {
 		return MergePolicy{Reason: "task merge authorization unavailable"}
 	}
-	return MergePolicy{Allowed: true}
+	head, why := cfg.headApprovalFor(b.Notes, pr.URL, pr.HeadSHA, time.Now())
+	return MergePolicy{Allowed: true, HeadApproval: head, HeadApprovalWhy: why}
 }
 
 // mergePlanPolicy additionally recognizes a live, explicit approval of this

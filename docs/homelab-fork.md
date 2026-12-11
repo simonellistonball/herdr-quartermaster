@@ -37,6 +37,14 @@ flags gt lacks become the API calls behind them (`--match-head-commit` is a
 `POST .../pulls/<n>/merge` with `head_commit_id`, `--disable-auto` a
 `DELETE .../pulls/<n>/merge`).
 
+A base branch that requires no approving review (common on Gitea) would
+otherwise leave every merge to the operator, because the merge gate wants an
+independent current-head review. The coordinator's approval stands in for it:
+`quartermaster review approve <bead> --pr <url> --head <sha> --by coordinator`
+records it on the bead, pinned to that head, and the worker merges at that head
+once `quartermaster review check` passes. A new head voids it. It waives only
+the independent review: checks, threads, ownership and the dial still apply.
+
 Where Gitea has no equivalent, quartermaster approximates:
 
 - `reviewDecision` and `mergeStateStatus` come from the PR's reviews, its head's

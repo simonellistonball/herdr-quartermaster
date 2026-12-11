@@ -1769,7 +1769,9 @@ func (s *stringListFlag) Set(v string) error {
 const reviewUsage = `usage:
   quartermaster review request <bead> [--head <40-sha>] [--pr <url>] [--reviewer <rev-bead>] [--spawn] [--agent K] [--max-rounds N] [--reset] [--by WHO] [--json]
   quartermaster review verdict <bead> (--file <json|-> | --verdict can_merge|cannot_merge --head <40-sha> --summary "..." [--finding "file:line: defect — consequence"]... [--later "..."]...) [--by WHO] [--no-route] [--json]
-  quartermaster review status [<bead>] [--json]`
+  quartermaster review status [<bead>] [--json]
+  quartermaster review approve <bead> --pr <url> --head <40-sha> --by coordinator [--reason "..."]
+  quartermaster review check <bead> --pr <url> --head <40-sha>`
 
 func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, out io.Writer) error {
 	if len(args) == 0 {
@@ -1777,6 +1779,8 @@ func reviewCmd(cfg Config, env reviewLoopEnv, args []string, stdin io.Reader, ou
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "approve", "check":
+		return headApprovalCmd(cfg, liveHeadApprovalEnv(cfg), sub, rest, out)
 	case "request", "start":
 		fs := flag.NewFlagSet("review request", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)

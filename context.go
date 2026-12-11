@@ -160,6 +160,11 @@ func coordinatorGuide(cfg Config) string {
 - A "ready to merge" thread's PR is approved (or needs no review) with its
   required checks green; the ticker has told its worker. Its worker merges it when
   `+"`autonomy check <bead> --action merge`"+` passes; otherwise %[15]s.
+- On a base branch that requires no approving review, a worker merges only an
+  independently reviewed head or one you approved. To approve one (green CI,
+  reviewed, no migrations or secrets), record it pinned to the exact head:
+  `+"`quartermaster review approve <bead> --pr <url> --head <full sha> --by coordinator --reason \"<evidence>\"`"+`
+  (it runs the bead's merge check and notes `+"`AUTO:`"+`). A new push voids it.
 - A "ready_for_review" inbox item means an open, non-draft PR is green,
   mergeable, `+"`REVIEW_REQUIRED`"+`, and has zero unresolved review threads (emitted once
   per head commit). Posting to an internal team review channel is class 5
