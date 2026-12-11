@@ -46,9 +46,14 @@ records it in quartermaster's journal, pinned to that head (the bead gets a
 merges at that head once `quartermaster review check` passes. A new head voids
 it. It waives only the independent review: checks, threads, ownership and the
 dial still apply. The journal is on the coordinator's host, so a worker on
-another host finds no approval and leaves the merge to the operator. Like plan
-approvals, it is not a boundary against a worker that edits quartermaster's
-state files.
+another host finds no approval and leaves the merge to the operator.
+`review approve` refuses a worker session (`QUARTERMASTER_BEAD` on it or any
+ancestor process) and always runs the bead's merge check, even `--by` the
+operator. That stops mistakes and casual misuse, not a determined worker on the
+same Unix account: one that detaches from its process tree, or appends to the
+journal directly, can still forge a record. A real boundary needs an identity
+the worker doesn't hold, such as the coordinator reviewing through its own forge
+account.
 
 Where Gitea has no equivalent, quartermaster approximates:
 

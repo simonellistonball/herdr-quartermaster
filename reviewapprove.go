@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,8 +29,15 @@ import (
 // never waives anything else: threads, ownership, checks, task association and
 // the autonomy dial all still apply, and where the forge requires a review it
 // counts for nothing. A new head voids it, as does age past approvalMaxAge.
-// Like the executor's plan approvals, it relies on workers not tampering with
-// quartermaster's state files; it is not a boundary against one that does.
+// `review approve` refuses a worker session: QUARTERMASTER_BEAD set on the
+// process or on any ancestor, so `env -u` in a worker's shell doesn't hide it.
+// It always runs the bead's merge check on the dial, even for --by the
+// operator, since a claimed name proves nothing. All of this guards against
+// mistakes and casual misuse, not a determined worker running as the same
+// Unix user: one that detaches from its process tree, or appends to the
+// journal itself, can still forge a record. A real boundary needs an identity
+// the worker doesn't hold, such as the coordinator reviewing through its own
+// forge account.
 
 const (
 	headApprovalTag     = "REVIEW APPROVED:"
@@ -152,12 +161,53 @@ func headApproved(pr *PR) bool {
 	return pr.Gate == nil || pr.Gate.Head == pr.HeadSHA
 }
 
+// workerSessionOf returns the QUARTERMASTER_BEAD of this process or its
+// nearest ancestor that has one, reading /proc where there is one.
+func workerSessionOf(getenv func(string) string, procRoot string, pid int) string {
+	if v := getenv("QUARTERMASTER_BEAD"); v != "" {
+		return v
+	}
+	for range 64 {
+		if pid <= 1 {
+			return ""
+		}
+		dir := filepath.Join(procRoot, strconv.Itoa(pid))
+		if env, err := os.ReadFile(filepath.Join(dir, "environ")); err == nil {
+			for _, kv := range strings.Split(string(env), "\x00") {
+				if v, ok := strings.CutPrefix(kv, "QUARTERMASTER_BEAD="); ok && v != "" {
+					return v
+				}
+			}
+		}
+		stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+		if err != nil {
+			return ""
+		}
+		// pid (comm) state ppid ...: comm may hold spaces and parentheses.
+		i := strings.LastIndexByte(string(stat), ')')
+		if i < 0 {
+			return ""
+		}
+		f := strings.Fields(string(stat[i+1:]))
+		if len(f) < 2 {
+			return ""
+		}
+		next, err := strconv.Atoi(f[1])
+		if err != nil || next == pid {
+			return ""
+		}
+		pid = next
+	}
+	return ""
+}
+
 type headApprovalEnv struct {
 	show    func(id string) (Bead, error)
 	note    func(id, text string) error
 	enforce func(b Bead, by string) (string, error)
-	getenv  func(string) string
-	now     func() time.Time
+	// workerSession is the bead of the worker session this runs in, if any.
+	workerSession func() string
+	now           func() time.Time
 	// approvals reads a bead's recorded approvals; record journals one.
 	approvals func(bead string, now time.Time) []headApproval
 	record    func(journalRecord) error
@@ -166,13 +216,13 @@ type headApprovalEnv struct {
 func liveHeadApprovalEnv(cfg Config) headApprovalEnv {
 	bd := Beads{}
 	return headApprovalEnv{
-		show:      bd.Show,
-		note:      bd.Note,
-		enforce:   func(b Bead, by string) (string, error) { return cfg.enforce(b, "merge", by) },
-		getenv:    os.Getenv,
-		now:       time.Now,
-		approvals: func(bead string, now time.Time) []headApproval { return loadHeadApprovals(cfg, bead, now) },
-		record:    appendJournal,
+		show:          bd.Show,
+		note:          bd.Note,
+		enforce:       func(b Bead, by string) (string, error) { return cfg.enforce(b, "merge", by) },
+		workerSession: func() string { return workerSessionOf(os.Getenv, "/proc", os.Getppid()) },
+		now:           time.Now,
+		approvals:     func(bead string, now time.Time) []headApproval { return loadHeadApprovals(cfg, bead, now) },
+		record:        appendJournal,
 	}
 }
 
@@ -237,14 +287,13 @@ func recordOrCheckHeadApproval(cfg Config, env headApprovalEnv, sub string, pos 
 	if !cfg.headApprovalBy(by) {
 		return fmt.Errorf("--by must be coordinator or %s, not %q", cfg.operatorName(), by)
 	}
-	if w := env.getenv("QUARTERMASTER_BEAD"); w != "" {
+	if w := env.workerSession(); w != "" {
 		return fmt.Errorf("a worker (%s) can't record a merge approval: %s's comes from the coordinator or %s", w, id, cfg.operatorName())
 	}
-	prefix, err := env.enforce(b, by)
+	// The dial runs whoever is named: --by the operator would otherwise skip
+	// it, and anyone can type the operator's name.
+	prefix, err := env.enforce(b, "coordinator")
 	if err != nil {
-		return err
-	}
-	if err := env.record(journalRecord{At: now, Kind: journalHeadApproval, Bead: id, Class: -1, Action: "merge", Pass: true, Text: url + " " + head + " " + by}); err != nil {
 		return err
 	}
 	text := fmt.Sprintf("%s %s at %s by %s on %s", headApprovalTag, url, head, by, now.UTC().Format(time.RFC3339))
@@ -254,8 +303,13 @@ func recordOrCheckHeadApproval(cfg Config, env headApprovalEnv, sub string, pos 
 	if prefix != "" {
 		text += "\n" + prefix + " approved merge of " + url + " at " + short(head)
 	}
+	// The note first: a note without a record counts for nothing, while a
+	// record without its note would be an approval no one can see.
 	if err := env.note(id, text); err != nil {
 		return err
+	}
+	if err := env.record(journalRecord{At: now, Kind: journalHeadApproval, Bead: id, Class: -1, Action: "merge", Pass: true, Text: url + " " + head + " " + by}); err != nil {
+		return fmt.Errorf("noted on %s but not recorded, so it doesn't count: %w", id, err)
 	}
 	fmt.Fprintf(w, "%s: recorded approval of %s at %s by %s; a new head voids it\n", id, url, short(head), by)
 	return nil

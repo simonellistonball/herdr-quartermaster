@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -236,10 +239,10 @@ func fakeHeadApprovalEnv(cfg Config, b *Bead, notes *[]string, recs *[]journalRe
 			b.Notes += "\n" + text
 			return nil
 		},
-		enforce:   func(Bead, string) (string, error) { return "AUTO: [coordinator L4 C4]", nil },
-		getenv:    func(string) string { return "" },
-		now:       time.Now,
-		approvals: func(bead string, _ time.Time) []headApproval { return cfg.headApprovalsFrom(*recs, bead) },
+		enforce:       func(Bead, string) (string, error) { return "AUTO: [coordinator L4 C4]", nil },
+		workerSession: func() string { return "" },
+		now:           time.Now,
+		approvals:     func(bead string, _ time.Time) []headApproval { return cfg.headApprovalsFrom(*recs, bead) },
 		record: func(r journalRecord) error {
 			*recs = append(*recs, r)
 			return nil
@@ -287,12 +290,7 @@ func TestHeadApprovalCmd(t *testing.T) {
 		{"short sha", headApprovalOpts{PR: approvedURL, Head: "0123456", By: "coordinator"}, nil, "full 40-character"},
 		{"PR not on bead", headApprovalOpts{PR: "https://github.com/acme/app/pull/56", Head: sha, By: "coordinator"}, nil, "is not noted"},
 		{"any worker session", headApprovalOpts{PR: approvedURL, Head: sha, By: "SEB"}, func(e headApprovalEnv) headApprovalEnv {
-			e.getenv = func(k string) string {
-				if k == "QUARTERMASTER_BEAD" {
-					return "some-other-bead"
-				}
-				return ""
-			}
+			e.workerSession = func() string { return "some-other-bead" }
 			return e
 		}, "can't record a merge approval"},
 		{"dial refuses", headApprovalOpts{PR: approvedURL, Head: sha, By: "coordinator"}, func(e headApprovalEnv) headApprovalEnv {
@@ -311,6 +309,100 @@ func TestHeadApprovalCmd(t *testing.T) {
 				t.Fatalf("err = %v, notes %d→%d, recs %d→%d; want %q and nothing recorded", err, before, len(notes), beforeRecs, len(recs), tc.want)
 			}
 		})
+	}
+}
+
+// --by the operator is only a claimed name: the dial still runs, as the
+// coordinator's check, and a refusal records nothing.
+func TestHeadApprovalOperatorStillRunsDial(t *testing.T) {
+	cfg := Config{Operator: "SEB"}
+	b := bead(StatusInProgress)
+	b.Notes = "PR: " + approvedURL
+	var notes []string
+	var recs []journalRecord
+	env := fakeHeadApprovalEnv(cfg, &b, &notes, &recs)
+	var asked []string
+	env.enforce = func(_ Bead, by string) (string, error) {
+		asked = append(asked, by)
+		return "", errors.New("level 2 below class 4")
+	}
+	err := headApprovalCmd(cfg, env, "approve", []string{b.ID, "--pr", approvedURL, "--head", sha, "--by", "SEB"}, &bytes.Buffer{})
+	if err == nil || !slices.Equal(asked, []string{"coordinator"}) || len(recs) != 0 || len(notes) != 0 {
+		t.Fatalf("err %v, dial asked as %v, recs %d, notes %d", err, asked, len(recs), len(notes))
+	}
+}
+
+// A failed note records nothing: no approval exists that no one can see.
+func TestHeadApprovalNoteBeforeRecord(t *testing.T) {
+	cfg := Config{Operator: "SEB"}
+	b := bead(StatusInProgress)
+	b.Notes = "PR: " + approvedURL
+	var notes []string
+	var recs []journalRecord
+	env := fakeHeadApprovalEnv(cfg, &b, &notes, &recs)
+	env.note = func(string, string) error { return errors.New("bd down") }
+	if err := headApprovalCmd(cfg, env, "approve", []string{b.ID, "--pr", approvedURL, "--head", sha, "--by", "coordinator"}, &bytes.Buffer{}); err == nil || len(recs) != 0 {
+		t.Fatalf("err %v, recs %v", err, recs)
+	}
+}
+
+// writeProc fakes /proc entries: pid's parent and environment.
+func writeProc(t *testing.T, root string, pid, ppid int, env ...string) {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(pid))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stat := fmt.Sprintf("%d (we ird) name) S %d 0 0", pid, ppid)
+	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "environ"), []byte(strings.Join(env, "\x00")+"\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// `env -u QUARTERMASTER_BEAD` in a worker's shell drops it from this
+// process, not from the worker's agent above it.
+func TestWorkerSessionFromAncestors(t *testing.T) {
+	root := t.TempDir()
+	none := func(string) string { return "" }
+	writeProc(t, root, 30, 20, "PATH=/bin")                                      // env -u'd shell
+	writeProc(t, root, 20, 10, "QUARTERMASTER_BEAD=hub-x", "BEADS_ACTOR=claude") // the worker's agent
+	writeProc(t, root, 10, 1)
+	if got := workerSessionOf(none, root, 30); got != "hub-x" {
+		t.Fatalf("ancestor worker not found: %q", got)
+	}
+	writeProc(t, root, 40, 10, "PATH=/bin") // the coordinator: no worker above
+	if got := workerSessionOf(none, root, 40); got != "" {
+		t.Fatalf("coordinator taken for a worker: %q", got)
+	}
+	if got := workerSessionOf(func(k string) string { return map[string]string{"QUARTERMASTER_BEAD": "hub-y"}[k] }, root, 40); got != "hub-y" {
+		t.Fatalf("own env ignored: %q", got)
+	}
+	writeProc(t, root, 50, 50) // a loop ends rather than spins
+	if got := workerSessionOf(none, root, 50); got != "" {
+		t.Fatalf("loop: %q", got)
+	}
+}
+
+// Where the forge requires a review, the ticker never treats a coordinator
+// approval as one.
+func TestTickerHeadApprovalIgnoredWhereReviewRequired(t *testing.T) {
+	cfg := Config{BranchPrefix: "tj/"}
+	b := bead(StatusInProgress)
+	b.Notes = "PR: " + approvedURL
+	withJournal(t, approvalRec(b.ID, approvedURL, sha, "coordinator", time.Now()))
+	for _, decision := range []string{"APPROVED", "REVIEW_REQUIRED"} {
+		p := unreviewedPR()
+		p.URL = approvedURL
+		p.ReviewDecision = decision
+		p.Gate.Reviews = []Review{approvalOf(otherSHA, time.Now().Add(-time.Hour))}
+		pol := mergeTaskPolicy(cfg, b, p, true)
+		p.Policy = &pol
+		if headApproved(&p) || readyToMerge(&p, summarizeChecks(p.Checks)) {
+			t.Fatalf("%s: coordinator approval stood in for a required review", decision)
+		}
 	}
 }
 
