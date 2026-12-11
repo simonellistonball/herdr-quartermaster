@@ -41,9 +41,14 @@ A base branch that requires no approving review (common on Gitea) would
 otherwise leave every merge to the operator, because the merge gate wants an
 independent current-head review. The coordinator's approval stands in for it:
 `quartermaster review approve <bead> --pr <url> --head <sha> --by coordinator`
-records it on the bead, pinned to that head, and the worker merges at that head
-once `quartermaster review check` passes. A new head voids it. It waives only
-the independent review: checks, threads, ownership and the dial still apply.
+records it in quartermaster's journal, pinned to that head (the bead gets a
+`REVIEW APPROVED:` note as a mirror; a note alone never counts), and the worker
+merges at that head once `quartermaster review check` passes. A new head voids
+it. It waives only the independent review: checks, threads, ownership and the
+dial still apply. The journal is on the coordinator's host, so a worker on
+another host finds no approval and leaves the merge to the operator. Like plan
+approvals, it is not a boundary against a worker that edits quartermaster's
+state files.
 
 Where Gitea has no equivalent, quartermaster approximates:
 

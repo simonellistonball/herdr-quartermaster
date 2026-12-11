@@ -16,31 +16,67 @@ const (
 	otherSHA    = "fedcba9876543210fedcba9876543210fedcba98"
 )
 
+func approvalRec(bead, url, head, by string, at time.Time) journalRecord {
+	return journalRecord{At: at, Kind: journalHeadApproval, Bead: bead, Class: -1, Action: "merge", Pass: true, Text: url + " " + head + " " + by}
+}
+
+// approvalNote is the bead-note mirror, which on its own must never count.
 func approvalNote(url, head, by string, at time.Time) string {
 	return fmt.Sprintf("%s %s at %s by %s on %s — green CI, reviewed", headApprovalTag, url, head, by, at.UTC().Format(time.RFC3339))
+}
+
+// withJournal makes recs the journal that merge policy reads.
+func withJournal(t *testing.T, recs ...journalRecord) {
+	t.Helper()
+	old := loadHeadApprovals
+	loadHeadApprovals = func(c Config, bead string, _ time.Time) []headApproval { return c.headApprovalsFrom(recs, bead) }
+	t.Cleanup(func() { loadHeadApprovals = old })
+}
+
+func TestCanonicalPR(t *testing.T) {
+	want := "github.com/acme/app#55"
+	for _, u := range []string{approvedURL, "https://GitHub.com/Acme/App/pull/55", "https://github.com/acme/app/pulls/55/"} {
+		if got := canonicalPR(u); got != want {
+			t.Fatalf("canonicalPR(%q) = %q", u, got)
+		}
+	}
+	for _, u := range []string{"https://github.com/acme/app/pull/5", "https://github.com/acme/app/pull/555", "https://github.com/acme/app2/pull/55", "https://evil.example/acme/app/pull/55"} {
+		if canonicalPR(u) == want {
+			t.Fatalf("%q matched %s", u, want)
+		}
+	}
+	if canonicalPR("https://github.com/acme/app/pull/55x") != "" || canonicalPR("PR: "+approvedURL) != "" {
+		t.Fatal("non-URL accepted")
+	}
 }
 
 func TestHeadApprovalFor(t *testing.T) {
 	cfg := Config{Operator: "SEB"}
 	now := time.Now()
+	const id = "backend-ab12"
 	for _, tc := range []struct {
-		name, notes, head, want string
+		name string
+		recs []journalRecord
+		want string
 	}{
-		{"exact head", approvalNote(approvedURL, sha, "coordinator", now), sha, ""},
-		{"operator", approvalNote(approvedURL, sha, "SEB", now), sha, ""},
-		{"none recorded", "PR: " + approvedURL, sha, "no coordinator approval recorded"},
-		{"new head voids it", approvalNote(approvedURL, otherSHA, "coordinator", now), sha, "a new head voids it"},
-		{"another PR", approvalNote("https://github.com/acme/app/pull/56", sha, "coordinator", now), sha, "no coordinator approval recorded"},
-		{"worker can't record one", approvalNote(approvedURL, sha, "worker", now), sha, "no coordinator approval recorded"},
-		{"too old", approvalNote(approvedURL, sha, "coordinator", now.Add(-8*24*time.Hour)), sha, "older than 7 days"},
-		{"latest approval wins", approvalNote(approvedURL, sha, "coordinator", now.Add(-time.Hour)) + "\n" + approvalNote(approvedURL, otherSHA, "coordinator", now), sha, "a new head voids it"},
-		{"mid-line text isn't a record", "note: " + approvalNote(approvedURL, sha, "coordinator", now), sha, "no coordinator approval recorded"},
+		{"exact head", []journalRecord{approvalRec(id, approvedURL, sha, "coordinator", now)}, ""},
+		{"operator", []journalRecord{approvalRec(id, approvedURL, sha, "SEB", now)}, ""},
+		{"Gitea-style URL of the same PR", []journalRecord{approvalRec(id, "https://GITHUB.com/acme/app/pulls/55", sha, "coordinator", now)}, ""},
+		{"none recorded", nil, "no coordinator approval recorded"},
+		{"new head voids it", []journalRecord{approvalRec(id, approvedURL, otherSHA, "coordinator", now)}, "a new head voids it"},
+		{"short head never matches", []journalRecord{approvalRec(id, approvedURL, sha[:12], "coordinator", now)}, "no coordinator approval recorded"},
+		{"another PR", []journalRecord{approvalRec(id, "https://github.com/acme/app/pull/56", sha, "coordinator", now)}, "no coordinator approval recorded"},
+		{"another bead", []journalRecord{approvalRec("other-bead", approvedURL, sha, "coordinator", now)}, "no coordinator approval recorded"},
+		{"worker can't record one", []journalRecord{approvalRec(id, approvedURL, sha, "worker", now)}, "no coordinator approval recorded"},
+		{"too old", []journalRecord{approvalRec(id, approvedURL, sha, "coordinator", now.Add(-8*24*time.Hour))}, "older than 7 days"},
+		{"latest by record order", []journalRecord{approvalRec(id, approvedURL, sha, "coordinator", now), approvalRec(id, approvedURL, otherSHA, "coordinator", now.Add(-time.Hour))}, "a new head voids it"},
+		{"future-dated record is ignored, not latest", []journalRecord{approvalRec(id, approvedURL, sha, "coordinator", now), approvalRec(id, approvedURL, otherSHA, "coordinator", now.Add(48*time.Hour))}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, why := cfg.headApprovalFor(tc.notes, approvedURL, tc.head, now)
+			got, why := headApprovalFor(cfg.headApprovalsFrom(tc.recs, id), approvedURL, sha, now)
 			if tc.want == "" {
-				if got != tc.head || why != "" {
-					t.Fatalf("got %q, %q; want approval of %s", got, why, tc.head)
+				if got != sha || why != "" {
+					t.Fatalf("got %q, %q; want approval of %s", got, why, sha)
 				}
 				return
 			}
@@ -68,16 +104,20 @@ func headApprovalRunner(g *fakeGH, auto bool, notes string) mergeRunner {
 	return mergeRunner{auto: auto, gh: g.run, policy: func(pr PR) MergePolicy { return mergeTaskPolicy(cfg, b, pr, true) }}
 }
 
+func mergeOp(auto bool) Step {
+	if auto {
+		return mergeStep("github.pr.automerge")
+	}
+	return mergeStep("github.pr.merge")
+}
+
 func TestCoordinatorHeadApprovalLetsMergeProceed(t *testing.T) {
+	withJournal(t, approvalRec("backend-ab12", approvedURL, sha, "coordinator", time.Now()))
 	for _, auto := range []bool{false, true} {
 		t.Run(fmt.Sprint("auto=", auto), func(t *testing.T) {
-			op := "github.pr.merge"
-			if auto {
-				op = "github.pr.automerge"
-			}
-			step := mergeStep(op)
+			step := mergeOp(auto)
 			g := &fakeGH{pr: unreviewedPR()}
-			m := headApprovalRunner(g, auto, approvalNote(approvedURL, sha, "coordinator", time.Now()))
+			m := headApprovalRunner(g, auto, "")
 			if err := m.pre(context.Background(), step); err != nil {
 				t.Fatalf("approved head refused: %v", err)
 			}
@@ -94,23 +134,30 @@ func TestCoordinatorHeadApprovalLetsMergeProceed(t *testing.T) {
 	}
 }
 
-func TestCoordinatorHeadApprovalRefusesAnotherHead(t *testing.T) {
+func TestCoordinatorHeadApprovalRefusals(t *testing.T) {
+	now := time.Now()
+	good := approvalRec("backend-ab12", approvedURL, sha, "coordinator", now)
 	for _, tc := range []struct {
 		name, notes, want string
+		recs              []journalRecord
 		edit              func(*PR)
 	}{
-		{"approval for an older head", approvalNote(approvedURL, otherSHA, "coordinator", time.Now()), "a new head voids it", nil},
-		{"no approval", "", "no coordinator approval recorded", nil},
-		{"approval doesn't waive open threads", approvalNote(approvedURL, sha, "coordinator", time.Now()), "1 open thread", func(p *PR) { p.Gate.OpenThreads = 1 }},
-		{"approval doesn't waive wrong owner", approvalNote(approvedURL, sha, "coordinator", time.Now()), "not owned", func(p *PR) { p.Gate.Author = "other" }},
+		{"approval for an older head", "", "a new head voids it", []journalRecord{approvalRec("backend-ab12", approvedURL, otherSHA, "coordinator", now)}, nil},
+		{"no approval", "", "no coordinator approval recorded", nil, nil},
+		{"a worker's note alone never counts", approvalNote(approvedURL, sha, "coordinator", now), "no coordinator approval recorded", nil, nil},
+		{"approval doesn't waive open threads", "", "1 open thread", []journalRecord{good}, func(p *PR) { p.Gate.OpenThreads = 1 }},
+		{"approval doesn't waive wrong owner", "", "not owned", []journalRecord{good}, func(p *PR) { p.Gate.Author = "other" }},
+		{"approval doesn't stand in where the forge requires review", "", "missing or stale current-head approval", []journalRecord{good}, func(p *PR) {
+			// Approved at an older head with stale approvals kept: GitHub
+			// says APPROVED, but no one reviewed this head.
+			p.ReviewDecision = "APPROVED"
+			p.Gate.Reviews = []Review{approvalOf(otherSHA, now.Add(-time.Hour))}
+		}},
 	} {
 		for _, auto := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.name, " auto=", auto), func(t *testing.T) {
-				op := "github.pr.merge"
-				if auto {
-					op = "github.pr.automerge"
-				}
-				step := mergeStep(op)
+				withJournal(t, tc.recs...)
+				step := mergeOp(auto)
 				p := unreviewedPR()
 				if tc.edit != nil {
 					tc.edit(&p)
@@ -132,10 +179,11 @@ func TestCoordinatorHeadApprovalRefusesAnotherHead(t *testing.T) {
 // On a no-review base branch, --auto merges at once: an approved head with
 // checks still running must wait rather than arm it.
 func TestCoordinatorHeadApprovalAutoWaitsForChecks(t *testing.T) {
+	withJournal(t, approvalRec("backend-ab12", approvedURL, sha, "coordinator", time.Now()))
 	p := unreviewedPR()
 	p.Checks = []Check{{Name: "build", Status: "IN_PROGRESS"}}
 	g := &fakeGH{pr: p}
-	m := headApprovalRunner(g, true, approvalNote(approvedURL, sha, "coordinator", time.Now()))
+	m := headApprovalRunner(g, true, "")
 	if err := m.pre(context.Background(), mergeStep("github.pr.automerge")); err == nil || !strings.Contains(err.Error(), "pending") {
 		t.Fatalf("pre = %v; want pending checks refusal", err)
 	}
@@ -146,17 +194,18 @@ func TestTickerReadyToMergeWithHeadApproval(t *testing.T) {
 	b := bead(StatusInProgress)
 	p := unreviewedPR()
 	p.URL = approvedURL
-	b.Notes = "PR: " + approvedURL
+	b.Notes = "PR: " + approvedURL + "\n" + approvalNote(approvedURL, sha, "coordinator", time.Now())
+	withJournal(t)
 	pol := mergeTaskPolicy(cfg, b, p, true)
 	p.Policy = &pol
 	c := summarizeChecks(p.Checks)
 	if readyToMerge(&p, c) {
-		t.Fatal("unreviewed PR ready without approval")
+		t.Fatal("unreviewed PR ready on a note alone")
 	}
 	if got := strings.Join(mergeBlockers(&p), "; "); !strings.Contains(got, "no coordinator approval recorded for "+approvedURL) {
 		t.Fatalf("refusal doesn't name the missing approval: %s", got)
 	}
-	b.Notes += "\n" + approvalNote(approvedURL, sha, "coordinator", time.Now())
+	withJournal(t, approvalRec(b.ID, approvedURL, sha, "coordinator", time.Now()))
 	pol = mergeTaskPolicy(cfg, b, p, true)
 	p.Policy = &pol
 	if !readyToMerge(&p, c) {
@@ -174,7 +223,7 @@ func TestTickerReadyToMergeWithHeadApproval(t *testing.T) {
 	}
 }
 
-func fakeHeadApprovalEnv(b *Bead, notes *[]string) headApprovalEnv {
+func fakeHeadApprovalEnv(cfg Config, b *Bead, notes *[]string, recs *[]journalRecord) headApprovalEnv {
 	return headApprovalEnv{
 		show: func(id string) (Bead, error) {
 			if id != b.ID {
@@ -187,9 +236,14 @@ func fakeHeadApprovalEnv(b *Bead, notes *[]string) headApprovalEnv {
 			b.Notes += "\n" + text
 			return nil
 		},
-		enforce: func(Bead, string) (string, error) { return "AUTO: [coordinator L4 C4]", nil },
-		getenv:  func(string) string { return "" },
-		now:     time.Now,
+		enforce:   func(Bead, string) (string, error) { return "AUTO: [coordinator L4 C4]", nil },
+		getenv:    func(string) string { return "" },
+		now:       time.Now,
+		approvals: func(bead string, _ time.Time) []headApproval { return cfg.headApprovalsFrom(*recs, bead) },
+		record: func(r journalRecord) error {
+			*recs = append(*recs, r)
+			return nil
+		},
 	}
 }
 
@@ -198,7 +252,8 @@ func TestHeadApprovalCmd(t *testing.T) {
 	b := bead(StatusInProgress)
 	b.Notes = "PR: " + approvedURL
 	var notes []string
-	env := fakeHeadApprovalEnv(&b, &notes)
+	var recs []journalRecord
+	env := fakeHeadApprovalEnv(cfg, &b, &notes, &recs)
 	var out bytes.Buffer
 	check := func(head string) error {
 		return headApprovalCmd(cfg, env, "check", []string{b.ID, "--pr", approvedURL, "--head", head}, &out)
@@ -208,6 +263,9 @@ func TestHeadApprovalCmd(t *testing.T) {
 	}
 	if err := headApprovalCmd(cfg, env, "approve", []string{b.ID, "--pr", approvedURL, "--head", sha, "--by", "coordinator", "--reason", "green CI"}, &out); err != nil {
 		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].Kind != journalHeadApproval || recs[0].Bead != b.ID {
+		t.Fatalf("journal = %+v", recs)
 	}
 	if len(notes) != 1 || !strings.HasPrefix(notes[0], headApprovalTag+" "+approvedURL+" at "+sha+" by coordinator on ") || !strings.Contains(notes[0], "AUTO: [coordinator L4 C4]") {
 		t.Fatalf("note = %q", notes)
@@ -228,15 +286,15 @@ func TestHeadApprovalCmd(t *testing.T) {
 		{"worker by", headApprovalOpts{PR: approvedURL, Head: sha, By: "worker"}, nil, "--by must be coordinator"},
 		{"short sha", headApprovalOpts{PR: approvedURL, Head: "0123456", By: "coordinator"}, nil, "full 40-character"},
 		{"PR not on bead", headApprovalOpts{PR: "https://github.com/acme/app/pull/56", Head: sha, By: "coordinator"}, nil, "is not noted"},
-		{"own worker", headApprovalOpts{PR: approvedURL, Head: sha, By: "coordinator"}, func(e headApprovalEnv) headApprovalEnv {
+		{"any worker session", headApprovalOpts{PR: approvedURL, Head: sha, By: "SEB"}, func(e headApprovalEnv) headApprovalEnv {
 			e.getenv = func(k string) string {
 				if k == "QUARTERMASTER_BEAD" {
-					return b.ID
+					return "some-other-bead"
 				}
 				return ""
 			}
 			return e
-		}, "can't approve its own"},
+		}, "can't record a merge approval"},
 		{"dial refuses", headApprovalOpts{PR: approvedURL, Head: sha, By: "coordinator"}, func(e headApprovalEnv) headApprovalEnv {
 			e.enforce = func(Bead, string) (string, error) { return "", errors.New("level 2 below class 4") }
 			return e
@@ -247,10 +305,10 @@ func TestHeadApprovalCmd(t *testing.T) {
 			if tc.env != nil {
 				e = tc.env(e)
 			}
-			before := len(notes)
+			before, beforeRecs := len(notes), len(recs)
 			err := recordOrCheckHeadApproval(cfg, e, "approve", []string{b.ID}, tc.o, &out)
-			if err == nil || !strings.Contains(err.Error(), tc.want) || len(notes) != before {
-				t.Fatalf("err = %v, notes %d→%d; want %q and no note", err, before, len(notes), tc.want)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(notes) != before || len(recs) != beforeRecs {
+				t.Fatalf("err = %v, notes %d→%d, recs %d→%d; want %q and nothing recorded", err, before, len(notes), beforeRecs, len(recs), tc.want)
 			}
 		})
 	}
