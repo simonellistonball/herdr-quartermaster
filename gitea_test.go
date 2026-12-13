@@ -1,6 +1,9 @@
 package main
 
 import (
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -311,5 +314,56 @@ func TestGiteaGates(t *testing.T) {
 	g, ok := gates[u]
 	if err != nil || !ok || g.Head != "h4" || g.OpenThreads != 1 || !g.At.Equal(now) {
 		t.Fatalf("Gates = %+v, %v", gates, err)
+	}
+}
+
+// TestTickerFollowsGiteaPRFromGiteaHostEnv is the ticker's own pass, over the
+// GitHub HTTP client, with the Gitea host coming only from $GITEA_HOST: the
+// open PR's details must come through gt, never the GitHub client, which
+// rejects the URL ("gh pr view: invalid PR URL").
+func TestTickerFollowsGiteaPRFromGiteaHostEnv(t *testing.T) {
+	dir := withGitea(t)
+	setGiteaHosts(nil, "gt") // the host comes from the environment alone
+	repo := gitRepoWithOrigin(t, "https://"+testGitea+"/simon/labs.git")
+	cfgDir := t.TempDir()
+	t.Setenv("QUARTERMASTER_CONFIG_DIR", cfgDir)
+	t.Setenv("GITEA_HOST", "https://"+testGitea)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("repo = \""+repo+"\"\nbranch_prefix = \"bead/\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	url := "https://" + testGitea + "/simon/labs/pulls/7"
+	giteaAnswer(t, dir, "user", `{"login":"simon"}`)
+	giteaAnswer(t, dir, "repos/simon/labs/pulls?limit=50&page=1&poster=simon&state=all", `[
+	 {"number":7,"title":"open one","html_url":"`+url+`","state":"open","mergeable":true,
+	  "head":{"ref":"bead/hub-7","label":"bead/hub-7","sha":"abc"},"base":{"ref":"main"}}]`)
+	giteaAnswer(t, dir, "repos/simon/labs/pulls/7", `{"number":7,"html_url":"`+url+`","state":"open","mergeable":true,
+	 "head":{"ref":"bead/hub-7","sha":"abc"},"base":{"ref":"main"}}`)
+	giteaAnswer(t, dir, "repos/simon/labs/pulls/7/reviews?limit=50", `[]`)
+	giteaAnswer(t, dir, "repos/simon/labs/commits/abc/status?limit=50", `{"state":"success","statuses":[
+	 {"context":"ci / test (pull_request)","status":"success"}]}`)
+	giteaAnswer(t, dir, "repos/simon/labs/branch_protections", `[]`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("GitHub client called for a Gitea repo: %s %s", r.Method, r.URL)
+		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+	}))
+	defer srv.Close()
+	var logs strings.Builder
+	tk := Ticker{cfg: cfg, gh: GH{http: newTestGHHTTPClient(t, srv, nil)}, log: log.New(&logs, "", 0), now: time.Now}
+	b := Bead{ID: "hub-7", Status: StatusInProgress, Notes: "PR: " + url}
+	st := TickerState{}
+	tk.refreshPRsFor(&st, []Bead{b}, []string{repo})
+
+	if strings.Contains(logs.String(), "invalid PR URL") {
+		t.Fatalf("Gitea PR went to the GitHub client:\n%s", logs.String())
+	}
+	pr, ok := st.PRs[b.ID]
+	if !ok || pr.URL != url || pr.State != "OPEN" || !pr.DetailsFresh {
+		t.Fatalf("PRs[%s] = %+v, %v; log:\n%s", b.ID, pr, ok, logs.String())
 	}
 }

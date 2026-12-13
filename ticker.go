@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -546,8 +547,19 @@ func (t Ticker) refreshPRsFor(st *TickerState, active []Bead, ghRepos []string) 
 		var detailErrs map[string]error
 		if len(openURLs) > 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*ghHTTPTimeout)
-			details, detailErrs = hc.ViewDetails(ctx, openURLs)
+			github, gitea := splitGitea(openURLs)
+			details, detailErrs = map[string]PR{}, map[string]error{}
+			if len(github) > 0 {
+				details, detailErrs = hc.ViewDetails(ctx, github)
+			}
 			cancel()
+			// Gitea PRs go through gt, as GH.View sends them: the GitHub
+			// client rejects their URLs.
+			if len(gitea) > 0 {
+				prs, errs := giteaDetails(gitea)
+				maps.Copy(details, prs)
+				maps.Copy(detailErrs, errs)
+			}
 		}
 		for i, b := range active {
 			if !sels[i].needDetail {
@@ -633,13 +645,18 @@ func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
 	if hc := t.gh.httpClient(); hc != nil {
 		refs := make([]ghRepoRef, len(ghRepos))
 		resolveErrs := make([]error, len(ghRepos))
+		onGitea := make([]bool, len(ghRepos))
 		eachLimit(len(ghRepos), ghParallel, func(i int) {
+			if _, _, ok := giteaRepo(ghRepos[i]); ok {
+				onGitea[i] = true // GH.Mine lists it through gt
+				return
+			}
 			refs[i], resolveErrs[i] = hc.resolveRepo(ghRepos[i])
 		})
 		resolved := make(map[string]ghRepoRef, len(ghRepos))
 		var unresolved []int
 		for i, repo := range ghRepos {
-			if resolveErrs[i] == nil {
+			if resolveErrs[i] == nil && !onGitea[i] {
 				resolved[repo] = refs[i]
 			} else {
 				unresolved = append(unresolved, i)
@@ -655,15 +672,14 @@ func (t Ticker) mineRepos(ghRepos []string) (map[string][]PR, []string) {
 		fbPRs := make([][]PR, len(unresolved))
 		fbErrs := make([]error, len(unresolved))
 		if len(unresolved) > 0 {
-			if t.gh.http != nil {
-				for j, idx := range unresolved {
+			eachLimit(len(unresolved), ghParallel, func(j int) {
+				idx := unresolved[j]
+				if t.gh.http != nil && !onGitea[idx] {
 					fbErrs[j] = resolveErrs[idx]
+					return
 				}
-			} else {
-				eachLimit(len(unresolved), ghParallel, func(j int) {
-					fbPRs[j], fbErrs[j] = GH{repo: ghRepos[unresolved[j]]}.Mine()
-				})
-			}
+				fbPRs[j], fbErrs[j] = GH{repo: ghRepos[idx]}.Mine()
+			})
 		}
 		fbIdx := make(map[int]int, len(unresolved))
 		for j, idx := range unresolved {
