@@ -683,6 +683,30 @@ func giteaLookup(urls []string) (map[string]PR, error) {
 	return prs, errors.Join(slices.DeleteFunc(errs, func(e error) bool { return e == nil })...)
 }
 
+// giteaDetails fetches each Gitea PR's full details through gt, a few at a
+// time, keyed by URL: the Gitea half of ghHTTPClient.ViewDetails.
+func giteaDetails(urls []string) (map[string]PR, map[string]error) {
+	found := make([]PR, len(urls))
+	errs := make([]error, len(urls))
+	eachLimit(len(urls), ghParallel, func(i int) {
+		g, slug, n, ok := giteaPRRef(urls[i])
+		if !ok {
+			errs[i] = fmt.Errorf("gitea pr view: invalid PR URL %q", urls[i])
+			return
+		}
+		found[i], errs[i] = g.view(slug, n, true)
+	})
+	prs, failed := map[string]PR{}, map[string]error{}
+	for i, u := range urls {
+		if errs[i] != nil {
+			failed[u] = errs[i]
+		} else {
+			prs[u] = found[i]
+		}
+	}
+	return prs, failed
+}
+
 // giteaDigest is DigestPRs for Gitea PRs: state, review decision, conflicts
 // and the head's combined status.
 func giteaDigest(urls []string) (map[string]DigestPR, int, error) {
