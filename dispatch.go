@@ -350,10 +350,11 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	}
 	hh := cfg.herdrOn(h, host)
 	var (
-		opened  Opened
-		branch  string
-		workdir string
-		repoRef string
+		opened   Opened
+		branch   string
+		workdir  string
+		repoRef  string
+		trustErr string // why the role dir couldn't be pre-trusted
 	)
 	if role.Worktree {
 		repo, _ := cfg.repoOn(host, b)
@@ -373,6 +374,12 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 		workdir, err = ensureRoleDir(id)
 		if err != nil {
 			return "", fmt.Errorf("role dir for %s: %w", id, err)
+		}
+		if kind == "claude" {
+			// Not worth failing over: the worker opens on the prompt instead.
+			if err := trustRoleDir(id); err != nil {
+				trustErr = "; role dir not pre-trusted: " + err.Error()
+			}
 		}
 		opened, err = hh.WorkspaceCreate(workdir, name, o.Focus)
 		if err != nil {
@@ -468,7 +475,7 @@ func dispatch(cfg Config, h Herdr, id string, o DispatchOpts) (string, error) {
 	where := opened.PaneID + onHost(host)
 	startedSummary := func() string {
 		if !role.Worktree {
-			return fmt.Sprintf("started %s on %s (%s, role %s, dir %s)", kind, id, where, role.Name, workdir)
+			return fmt.Sprintf("started %s on %s (%s, role %s, dir %s)", kind, id, where, role.Name, workdir) + trustErr
 		}
 		if role.Name != roleImplementer {
 			return fmt.Sprintf("started %s on %s (%s, role %s, branch %s)", kind, id, where, role.Name, branch)

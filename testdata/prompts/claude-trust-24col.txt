@@ -1,0 +1,18 @@
+
+────────────────────────
+ Trust this folder?
+
+ │ /home/user/.local/st
+ │ ate/quartermaster/ro
+ │ les/task-7
+
+ Files here can run
+ code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this
+   folder
+
+ enter to confirm · esc
+ to cancel
