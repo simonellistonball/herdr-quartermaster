@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ApprovalPrompt is a selection prompt an agent's pane is showing: a tool
@@ -40,10 +42,12 @@ type PromptOption struct {
 }
 
 var (
-	optionRe    = regexp.MustCompile(`^(\s*)([❯›>⟩]\s*)?(\d+)\.\s+(.*)$`)
-	cursorRe    = regexp.MustCompile(`^(\s*)[❯›>⟩]\s+(.*)$`)
-	footerRe    = regexp.MustCompile(`(?i)\b(esc|enter) to\b|press enter|\benter (?:to )?confirm\b`)
-	countdownRe = regexp.MustCompile(`will automatically deny this request in (.+?), to avoid`)
+	optionRe = regexp.MustCompile(`^(\s*)([❯›>⟩]\s*)?(\d+)\.\s+(.*)$`)
+	cursorRe = regexp.MustCompile(`^(\s*)[❯›>⟩]\s+(.*)$`)
+	footerRe = regexp.MustCompile(`(?i)\b(esc|enter) to\b|press enter|\benter (?:to )?confirm\b`)
+	// wrappedFooterRe is a footer a narrow pane broke over lines, joined back.
+	wrappedFooterRe = regexp.MustCompile(`(?i)^(enter to confirm|esc to cancel)\b`)
+	countdownRe     = regexp.MustCompile(`will automatically deny this request in (.+?), to avoid`)
 )
 
 // promptHeaderMax bounds how far above its options a prompt's text is looked
@@ -67,7 +71,9 @@ func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	if end < 0 {
 		return ApprovalPrompt{}, false
 	}
-	if !footerRe.MatchString(lines[end]) {
+	if start := wrappedFooter(lines, end); start < end {
+		end = start
+	} else if !footerRe.MatchString(lines[end]) {
 		return parseBoxedPrompt(lines, end)
 	}
 	// The option block: the non-blank lines right above the footer.
@@ -82,7 +88,7 @@ func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	for first > 0 && lines[first-1] != "" && !isRule(lines[first-1]) {
 		first--
 	}
-	opts, numbered, skip, ok := parseOptions(lines[first : last+1])
+	opts, numbered, skip, ok := parseOptions(lines[first:last+1], paneWidth(lines))
 	if !ok {
 		return ApprovalPrompt{}, false
 	}
@@ -102,6 +108,39 @@ func parsePrompt(screen string) (ApprovalPrompt, bool) {
 	p.Lines, p.Countdown = headerLines(lines[top:first])
 	p.Hash = promptHash(p)
 	return p, true
+}
+
+// wrappedFooterMax bounds how many lines a wrapped footer takes.
+const wrappedFooterMax = 4
+
+// wrappedFooter is the first line of the footer ending at end when a narrow
+// pane wrapped it ("enter to confirm · esc to", "cancel"): the whole text
+// block at the bottom, reading as a footer once joined. It is end when the
+// footer, if there is one, is on one line.
+func wrappedFooter(lines []string, end int) int {
+	start := end
+	for start > 0 && lines[start-1] != "" && !isRule(lines[start-1]) {
+		start--
+	}
+	if end-start >= wrappedFooterMax {
+		return end
+	}
+	joined := strings.Join(strings.Fields(strings.Join(lines[start:end+1], " ")), " ")
+	if !wrappedFooterRe.MatchString(joined) {
+		return end
+	}
+	return start
+}
+
+// paneWidth is the width of the last rule on screen, which spans the pane; 0
+// when there is none.
+func paneWidth(lines []string) int {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if isRule(lines[i]) {
+			return len([]rune(lines[i]))
+		}
+	}
+	return 0
 }
 
 // headerLines is a prompt's text above its options: blank and separator
@@ -171,7 +210,7 @@ func parseBoxedPrompt(lines []string, end int) (ApprovalPrompt, bool) {
 		if optEnd < top {
 			break
 		}
-		opts, numbered, skip, ok := parseOptions(lines[top : optEnd+1])
+		opts, numbered, skip, ok := parseOptions(lines[top:optEnd+1], 0)
 		if !ok {
 			continue
 		}
@@ -187,8 +226,10 @@ func parseBoxedPrompt(lines []string, end int) (ApprovalPrompt, bool) {
 // parseOptions reads an option block: a numbered menu (1. Yes, 2. No, with
 // wrapped labels continuing on indented lines) or a plain one, each option on
 // its own line, one of them under the cursor. Lines before the first option
-// are the question; skip is how many there are.
-func parseOptions(block []string) (opts []PromptOption, numbered bool, skip int, ok bool) {
+// are the question; skip is how many there are. width is the pane's, 0 when
+// unknown: a plain menu's wrapped label continues at the column its options
+// start at, and only the width tells the two apart.
+func parseOptions(block []string, width int) (opts []PromptOption, numbered bool, skip int, ok bool) {
 	// The menu is the last "1." that starts one: a file or command shown above
 	// it can hold numbered lines of its own.
 	for start := len(block) - 1; start >= 0; start-- {
@@ -213,6 +254,8 @@ func parseOptions(block []string) (opts []PromptOption, numbered bool, skip int,
 	for i, l := range block {
 		if m := cursorRe.FindStringSubmatch(l); m != nil && len([]rune(l))-len([]rune(m[2])) == col {
 			opts = append(opts, PromptOption{Number: len(opts) + 1, Label: strings.TrimSpace(m[2]), Selected: true})
+		} else if indent(l) == col && len(opts) > 0 && wrapsFrom(block[i-1], l, width) {
+			opts[len(opts)-1].Label += " " + strings.TrimSpace(l)
 		} else if indent(l) == col {
 			opts = append(opts, PromptOption{Number: len(opts) + 1, Label: strings.TrimSpace(l)})
 		} else {
@@ -221,6 +264,14 @@ func parseOptions(block []string) (opts []PromptOption, numbered bool, skip int,
 		}
 	}
 	return opts, false, skip, validMenu(opts)
+}
+
+// wrapsFrom reports whether l continues prev, wrapped at width: it starts in
+// lower case, with a word that had no room left on prev.
+func wrapsFrom(prev, l string, width int) bool {
+	word, _, _ := strings.Cut(strings.TrimSpace(l), " ")
+	r, _ := utf8.DecodeRuneInString(word)
+	return unicode.IsLower(r) && len([]rune(prev))+1+len([]rune(word)) > width && width > 0
 }
 
 // numberedMenu reads lines from option 1 on: each option numbered in turn, a

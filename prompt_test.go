@@ -102,6 +102,49 @@ func TestParsePromptTrust(t *testing.T) {
 	}
 }
 
+// The narrow captures are Claude Code 2.1.353 at 30 and 24 columns: the
+// footer wraps in both, and "Yes, I trust this folder" wraps at 24.
+func TestParsePromptTrustNarrow(t *testing.T) {
+	for _, name := range []string{"claude-trust-30col.txt", "claude-trust-24col.txt"} {
+		t.Run(name, func(t *testing.T) {
+			p, ok := parsePrompt(screen(t, name))
+			if !ok {
+				t.Fatal("no prompt found")
+			}
+			if p.Numbered || !slices.Equal(labels(p), []string{"No, exit", "Yes, I trust this folder"}) || !p.Options[0].Selected {
+				t.Fatalf("options = %+v", p.Options)
+			}
+			if p.Lines[0] != "Trust this folder?" || len(p.Hash) != 8 {
+				t.Errorf("lines = %q, hash %q", p.Lines, p.Hash)
+			}
+			o, err := p.choose("yes")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p.keys(o); !slices.Equal(got, []string{"down", "enter"}) {
+				t.Errorf("keys = %q", got)
+			}
+		})
+	}
+}
+
+func TestParsePromptFooterSplitAtSeparator(t *testing.T) {
+	// The last line alone reads as a footer; the one above it is no option.
+	p, ok := parsePrompt("Trust this folder?\n\n ❯ No, exit\n   Yes\n\n enter to confirm ·\n esc to cancel\n")
+	if !ok || !slices.Equal(labels(p), []string{"No, exit", "Yes"}) {
+		t.Fatalf("options = %+v, %v", p.Options, ok)
+	}
+}
+
+func TestParsePromptLowercaseOptionsStaySeparate(t *testing.T) {
+	// Short lower-case options had room on the line above, so nothing wrapped.
+	rule := strings.Repeat("─", 24)
+	p, ok := parsePrompt(rule + "\n Pick one\n\n ❯ allow\n   deny\n   always\n\n enter to confirm · esc\n to cancel\n")
+	if !ok || !slices.Equal(labels(p), []string{"allow", "deny", "always"}) {
+		t.Fatalf("options = %+v, %v", p.Options, ok)
+	}
+}
+
 func TestParsePromptAgyTrust(t *testing.T) {
 	p, ok := parsePrompt(screen(t, "agy-trust.txt"))
 	if !ok {

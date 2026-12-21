@@ -42,7 +42,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("HOME", home)
 	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	os.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
-	for _, k := range []string{"HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION", "BEADS_DIR"} {
+	for _, k := range []string{"HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION", "BEADS_DIR", "CLAUDE_CONFIG_DIR"} {
 		os.Unsetenv(k)
 	}
 	// Tap URLs must never carry the live machine's MagicDNS name in a test:

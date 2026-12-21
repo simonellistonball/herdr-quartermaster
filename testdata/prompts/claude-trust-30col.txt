@@ -1,0 +1,16 @@
+
+──────────────────────────────
+ Trust this folder?
+
+ │ /home/user/.local/state/qu
+ │ artermaster/roles/task-7
+
+ Files here can run code
+ without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to
+ cancel
