@@ -212,6 +212,12 @@ Usage:
                                                        list recent async jobs (newest first) with age; needs no daemon
   quartermaster executor run|install|uninstall|status  the daemon that runs approved plans, durably; install sets
                                                        up its systemd user unit; it resumes unfinished plans on start
+  quartermaster cmd add [--bead B] [--why W] [-- <command>]
+                                                       store a command for the operator (stdin when none follows),
+                                                       printing its number; show it in full and ask for "! qm run <n>"
+  quartermaster cmd list|show <n>                      the stored commands, and whether each ran
+  quartermaster run <n> [--again]                      the operator runs stored command n: prints it, runs it with bash
+                                                       here, records the exit; a success reruns only with --again
   quartermaster run -- gh|pulumi|tofu <args>           what the shims on a worker's PATH run: gh pr merge, gh api
                                                        PUT .../pulls/N/merge, pulumi up and tofu apply go to the
                                                        executor as a plan (applies from a clean checkout of the
@@ -304,8 +310,15 @@ func run(args []string) error {
 		fmt.Print(usage)
 		return nil
 	case "run":
-		// What a shim runs; its argv is the tool's, so no flag parsing.
+		// qm run <n>: a command the coordinator stored for the operator
+		// (runstash.go). Otherwise what a shim runs; its argv is the tool's,
+		// so no flag parsing.
+		if isStoredCmdRun(args[1:]) {
+			return runStoredCmd(liveCmdStash(), args[1:], os.Stdin, os.Stdout, os.Stderr)
+		}
 		return runCmd(args[1:], liveShimRun())
+	case "cmd":
+		return cmdCmd(liveCmdStash(), args[1:], os.Stdin, os.Stdout)
 	}
 	// gate works without a config: the default [autonomy] has no prod
 	// patterns, so every target is production.

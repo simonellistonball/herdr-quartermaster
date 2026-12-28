@@ -536,6 +536,9 @@ func TestHCClaudeSettings(t *testing.T) {
 				Command string `json:"command"`
 			} `json:"hooks"`
 		} `json:"hooks"`
+		Permissions struct {
+			Deny []string `json:"deny"`
+		} `json:"permissions"`
 	}
 	if err := json.Unmarshal([]byte(hcClaudeSettings()), &s); err != nil {
 		t.Fatal(err)
@@ -550,6 +553,9 @@ func TestHCClaudeSettings(t *testing.T) {
 		if len(hs) != 1 || len(hs[0].Hooks) != 1 || hs[0].Hooks[0].Type != "command" || !strings.Contains(hs[0].Hooks[0].Command, frag) {
 			t.Errorf("%s: %+v", ev, hs)
 		}
+	}
+	if !slices.Contains(s.Permissions.Deny, "Bash(qm run:*)") || !slices.Contains(s.Permissions.Deny, "Bash(quartermaster run:*)") {
+		t.Errorf("deny %v", s.Permissions.Deny)
 	}
 	if s.Hooks["PreToolUse"][0].Matcher != "AskUserQuestion" || s.Hooks["Notification"][0].Matcher != "permission_prompt|elicitation_dialog" {
 		t.Errorf("matchers %+v", s.Hooks)
