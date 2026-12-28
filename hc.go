@@ -655,7 +655,10 @@ func hcStatusHook(state, kind string) string {
 // status to hc, which (unlike herdr) never reads the screen: idle once a
 // session starts, working from a prompt to the end of its turn (and again
 // after a tool a person approved), blocked at a permission prompt or a
-// question, done when the turn ends, cleared when the session ends.
+// question, done when the turn ends, cleared when the session ends. It also
+// denies the agent `qm run <n>` (runstash.go): stored commands are for the
+// operator to run with "!", which deny rules leave alone, and an agent that
+// ran one would skip the permission check on the command inside.
 func hcClaudeSettings() string {
 	hook := func(matcher, state, kind string) []map[string]any {
 		h := map[string]any{"hooks": []map[string]any{{"type": "command", "command": hcStatusHook(state, kind)}}}
@@ -672,7 +675,7 @@ func hcClaudeSettings() string {
 		"Notification":     hook("permission_prompt|elicitation_dialog", "blocked", "permission"),
 		"Stop":             hook("", "done", ""),
 		"SessionEnd":       hook("", "clear", ""),
-	}}
+	}, "permissions": map[string]any{"deny": storedCmdDeny}}
 	out, _ := json.Marshal(s)
 	return string(out)
 }
