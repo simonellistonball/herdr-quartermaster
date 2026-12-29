@@ -18,6 +18,20 @@ import (
 )
 
 // Park ends a's agent and keeps its worktree.
+// LostAgents are agents whose program the multiplexer lost while keeping
+// their terminal, as hc does across a restart. They are not in Agents; the
+// next AgentStart under the same name replaces them. herdr has none.
+func (h Herdr) LostAgents() []Agent {
+	l, ok := h.mux.(interface {
+		Lost(w muxWhere) ([]Agent, error)
+	})
+	if !ok {
+		return nil
+	}
+	agents, _ := l.Lost(h.where())
+	return agents
+}
+
 func (h Herdr) Park(a Agent) error {
 	if h.mux != nil {
 		return h.mux.Park(h.where(), a)

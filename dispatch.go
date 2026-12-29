@@ -742,6 +742,17 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 			return "renamed the " + a.Name + " coordinator to " + cfg.CoordinatorName + " and focused it", h.Focus(cfg.CoordinatorName)
 		}
 	}
+	// A coordinator the multiplexer lost (hc after a pod restart keeps its
+	// terminal as a bare shell) is started again where it left off.
+	continuing := false
+	for _, a := range h.LostAgents() {
+		if a.Name == cfg.CoordinatorName {
+			continuing = true
+			if kind == "" && validKinds[a.Kind] {
+				kind = a.Kind
+			}
+		}
+	}
 	if kind == "" {
 		kind = cfg.CoordinatorAgent
 	}
@@ -765,6 +776,11 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 	first := "Run `quartermaster context` and give me a short status: what needs me, what's in review, what's ready to start."
 	first = withCoordinatorHandoff(cfg, first)
 	args := cfg.coordinatorArgs(kind)
+	started := "started the coordinator in "
+	if continuing {
+		args = append(args, resumeArgs[kind]...)
+		started = "restarted the lost coordinator, continuing its conversation, in "
+	}
 	mcpExtra, err := cfg.coordinatorMCPArgs(kind)
 	if err != nil {
 		return "", err
@@ -788,12 +804,12 @@ func openDirectCoordinator(cfg Config, h Herdr, kind string) (string, error) {
 			return "", err
 		}
 		h.Notify("quartermaster: coordinator is waiting for you", "Answer its startup prompt (folder trust?); its first prompt follows.")
-		return "started the coordinator in " + opened.PaneID + "; it is at a startup prompt", nil
+		return started + opened.PaneID + "; it is at a startup prompt", nil
 	}
 	if err := h.Prompt(cfg.CoordinatorName, first); err != nil {
 		return "", err
 	}
-	return "started the coordinator in " + opened.PaneID, nil
+	return started + opened.PaneID, nil
 }
 
 // relabelCoordinatorWorkspace renames the coordinator's workspace, created

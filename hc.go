@@ -272,8 +272,32 @@ func (t hcTerminal) ours() bool { return t.Labels[hcLabelTool] == toolName }
 
 // isAgent reports a terminal to list as an agent: one quartermaster started,
 // or any program that reports an agent status (an agent a person started).
+// A lost agent is not one: its terminal holds only a shell.
 func (t hcTerminal) isAgent() bool {
-	return t.State == "live" && (t.Labels[hcLabelKind] != "" || t.Reported)
+	return t.State == "live" && !t.lost() && (t.Labels[hcLabelKind] != "" || t.Reported)
+}
+
+// lost reports an agent of ours that the core lost, as a pod or core restart
+// does: a kept terminal (Herdr keeps the ones it shows) comes back live, with
+// its labels, but running a fresh interactive shell in place of the `sh -c`
+// line AgentStart ran. Both the terminal's program and its foreground must be
+// a bare shell, so an agent starting up or running, or a command someone
+// typed into the shell, is never taken for lost.
+func (t hcTerminal) lost() bool {
+	return t.State == "live" && t.ours() && t.Labels[hcLabelKind] != "" &&
+		t.Foreground != nil && bareShell(t.Argv) && bareShell(t.Foreground.Argv)
+}
+
+// bareShell reports an interactive shell: a shell with no -c command.
+func bareShell(argv []string) bool {
+	if len(argv) == 0 || slices.Contains(argv, "-c") {
+		return false
+	}
+	switch strings.TrimPrefix(filepath.Base(argv[0]), "-") {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish":
+		return true
+	}
+	return false
 }
 
 // hcAgentStatus maps an OSC 7501 word onto herdr's agent_status words:
@@ -407,7 +431,7 @@ func (b *hcBackend) coordinator(w muxWhere) string {
 		prefix = w.Machine + "/"
 	}
 	for _, t := range ts {
-		if t.State == "live" && t.Labels[hcLabelRole] == "coordinator" && t.Labels[hcLabelTool] == toolName &&
+		if t.State == "live" && !t.lost() && t.Labels[hcLabelRole] == "coordinator" && t.Labels[hcLabelTool] == toolName &&
 			strings.HasPrefix(t.Address, prefix) && (prefix != "" || !strings.Contains(t.Address, "/")) {
 			return t.Address
 		}
@@ -422,6 +446,22 @@ func (b *hcBackend) get(target string) (hcTerminal, error) {
 		return t, err
 	}
 	return t, json.Unmarshal(res, &t)
+}
+
+// Lost lists the agents of ours on w's machine that the core lost (see
+// hcTerminal.lost). They are not agents; AgentStart replaces them.
+func (b *hcBackend) Lost(w muxWhere) ([]Agent, error) {
+	ts, err := b.list(false)
+	if err != nil {
+		return nil, err
+	}
+	var out []Agent
+	for _, t := range ts {
+		if t.machine() == w.Machine && t.lost() {
+			out = append(out, t.agent(w.Host))
+		}
+	}
+	return out, nil
 }
 
 func (b *hcBackend) Agents(w muxWhere) ([]Agent, error) {
@@ -823,17 +863,26 @@ func (b *hcBackend) awaitReady(target string) error {
 	}
 }
 
-// removeFinished removes finished terminals called name, so the name and the
-// address resolve to the new one only. Best effort.
+// removeFinished removes finished terminals called name, and lost agents'
+// (see hcTerminal.lost), so the name and the address resolve to the new one
+// only. Best effort.
 func (b *hcBackend) removeFinished(w muxWhere, name string) {
 	ts, err := b.list(true)
 	if err != nil {
 		return
 	}
 	for _, t := range ts {
-		if t.State == "finished" && t.Name == name && t.machine() == w.Machine {
-			_, _ = b.client.call("terminal.rm", map[string]any{"terminal": t.Address}, callTimeout)
+		if t.Name != name || t.machine() != w.Machine {
+			continue
 		}
+		// A lost agent's shell is ended first: a kept terminal that is
+		// killed finishes (reason killed) and is not revived.
+		if t.lost() {
+			_, _ = b.client.call("terminal.kill", map[string]any{"terminal": t.Address}, 30*time.Second)
+		} else if t.State != "finished" {
+			continue
+		}
+		_, _ = b.client.call("terminal.rm", map[string]any{"terminal": t.Address}, callTimeout)
 	}
 }
 

@@ -663,3 +663,118 @@ func TestMuxSelf(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// lostTerminals are a coordinator the core lost (a kept terminal revived as a
+// bare shell after a restart) beside terminals that must not read as lost.
+func lostTerminals() []map[string]any {
+	ours := func(role string) map[string]any {
+		return map[string]any{hcLabelTool: toolName, hcLabelKind: "claude", hcLabelRole: role, hcLabelArgv: `["claude"]`}
+	}
+	return []map[string]any{
+		{"address": "t1", "name": "quartermaster", "state": "live", "keep": true, "labels": ours("coordinator"),
+			"argv": []string{"/bin/zsh"}, "foreground": map[string]any{"argv": []string{"/bin/zsh"}, "name": "zsh"}},
+		// running: the launch line, with the agent in the foreground
+		{"address": "t2", "name": "hub-1", "state": "live", "keep": true, "labels": ours("worker"), "reported": true,
+			"argv": []string{"sh", "-c", "exec 'claude'"}, "foreground": map[string]any{"argv": []string{"claude", "--continue"}, "name": "claude"}},
+		// starting: the launch shell has not exec'd the agent yet
+		{"address": "t3", "name": "hub-2", "state": "live", "labels": ours("worker"),
+			"argv": []string{"sh", "-c", "exec 'claude'"}, "foreground": map[string]any{"argv": []string{"sh", "-c", "exec 'claude'"}, "name": "sh"}},
+		// revived, but someone is running a command in its shell
+		{"address": "t4", "name": "hub-3", "state": "live", "keep": true, "labels": ours("worker"),
+			"argv": []string{"/bin/zsh"}, "foreground": map[string]any{"argv": []string{"quartermaster", "resume"}, "name": "quartermaster"}},
+		// a login shell someone opened: not ours
+		{"address": "t5", "state": "live", "labels": map[string]any{},
+			"argv": []string{"-zsh"}, "foreground": map[string]any{"argv": []string{"-zsh"}, "name": "zsh"}},
+	}
+}
+
+func TestHCLostAgents(t *testing.T) {
+	f := newFakeHC(t, func(m string, p map[string]any) (any, *hcError) {
+		return map[string]any{"terminals": lostTerminals(), "hidden_finished": 0, "machines": []any{}}, nil
+	})
+	t.Setenv("QUARTERMASTER_STATE_DIR", t.TempDir())
+	b := testHC(f)
+	agents, err := b.Agents(muxWhere{Host: localHost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, a := range agents {
+		names = append(names, a.Name)
+	}
+	if !slices.Equal(names, []string{"hub-1", "hub-2", "hub-3"}) {
+		t.Errorf("agents %v: the lost coordinator is not one, the rest are", names)
+	}
+	lost, err := b.Lost(muxWhere{Host: localHost})
+	if err != nil || len(lost) != 1 || lost[0].Name != "quartermaster" || lost[0].Kind != "claude" || lost[0].PaneID != "t1" {
+		t.Fatalf("lost %+v %v", lost, err)
+	}
+	if c := b.coordinator(muxWhere{}); c != "" {
+		t.Errorf("workers would hang under the lost coordinator's shell %q", c)
+	}
+	if got := (Herdr{mux: b}).LostAgents(); len(got) != 1 {
+		t.Errorf("Herdr.LostAgents %+v", got)
+	}
+	if got := (Herdr{}).LostAgents(); got != nil {
+		t.Errorf("herdr has no lost agents: %+v", got)
+	}
+}
+
+func TestHCRemoveFinishedEndsLost(t *testing.T) {
+	terms := append(lostTerminals(),
+		map[string]any{"address": "t6", "name": "quartermaster", "state": "finished", "labels": map[string]any{}})
+	f := newFakeHC(t, func(m string, p map[string]any) (any, *hcError) {
+		if m == "terminal.list" {
+			return map[string]any{"terminals": terms}, nil
+		}
+		return map[string]any{}, nil
+	})
+	b := testHC(f)
+	b.removeFinished(muxWhere{}, "quartermaster")
+	b.removeFinished(muxWhere{}, "hub-1") // running: left alone
+	b.removeFinished(muxWhere{}, "hub-3") // a command in a revived shell: left alone
+	var got []string
+	f.mu.Lock()
+	for _, c := range f.calls {
+		if c.Method != "terminal.list" {
+			got = append(got, c.Method+" "+c.Params["terminal"].(string))
+		}
+	}
+	f.mu.Unlock()
+	if want := []string{"terminal.kill t1", "terminal.rm t1", "terminal.rm t6"}; !slices.Equal(got, want) {
+		t.Errorf("calls %v, want %v", got, want)
+	}
+}
+
+// After a pod restart the coordinator's kept terminal is a bare shell:
+// `quartermaster coordinator` starts it again, continuing its conversation,
+// instead of focusing the shell.
+func TestOpenCoordinatorRestartsLostHC(t *testing.T) {
+	cfg, _, _ := startCoordinatorHarness(t, "")
+	withHandoffLookup(t, "")
+	f := newFakeHC(t, func(m string, p map[string]any) (any, *hcError) {
+		switch m {
+		case "terminal.list":
+			return map[string]any{"terminals": lostTerminals()[:1], "hidden_finished": 0, "machines": []any{}}, nil
+		case "terminal.get":
+			return map[string]any{"address": "t9", "name": p["terminal"], "state": "live", "status": map[string]any{"state": "idle"}}, nil
+		case "terminal.run":
+			return map[string]any{"address": "t9", "name": p["name"], "state": "live"}, nil
+		}
+		return map[string]any{}, nil
+	})
+	msg, err := openCoordinator(cfg, Herdr{mux: testHC(f)}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(msg, "restarted the lost coordinator") {
+		t.Errorf("message %q", msg)
+	}
+	if p := f.last("terminal.kill"); p["terminal"] != "t1" {
+		t.Errorf("kill %v, want the lost shell t1", p)
+	}
+	run := f.last("terminal.run")
+	if line, _ := run["line"].(string); run["name"] != "quartermaster" || !strings.Contains(line, "exec 'claude' '--continue'") {
+		t.Errorf("run %v %q", run["name"], line)
+	}
+}
